@@ -40,10 +40,11 @@ class MappedFile {
   MappedFile& operator=(const MappedFile&) = delete;
 
   // Touch every page so a timed pass measures the work, not disk reads and page faults.
-  void prefault() const {
+  void prefault(std::size_t upto = SIZE_MAX) const {
     volatile std::uint8_t sink = 0;
     const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
-    for (std::size_t off = 0; off < size_; off += page) sink = sink ^ data_[off];
+    const std::size_t end = upto < size_ ? upto : size_;
+    for (std::size_t off = 0; off < end; off += page) sink = sink ^ data_[off];
   }
 
   [[nodiscard]] const std::uint8_t* data() const noexcept { return data_; }

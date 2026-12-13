@@ -8,6 +8,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "itch/parser.hpp"
@@ -347,6 +348,39 @@ TEST_P(RoundTrip, EveryFieldSurvivesEncodeFrameParse) {
   }
   EXPECT_TRUE(pending.empty());
   ASSERT_EQ(chunked.recs, expected);
+
+  // The batched walk must dispatch exactly the same messages, for any batch size, and stop
+  // at the same partial frame.
+  auto batched = [&](auto tag, std::size_t n) {
+    constexpr std::size_t B = decltype(tag)::value;
+    Extract e;
+    const StreamResult br = parse_stream_batched<B>(stream.data(), n, e);
+    Extract plain;
+    const StreamResult pr = parse_stream(stream.data(), n, plain);
+    EXPECT_EQ(br.consumed, pr.consumed) << "B=" << B << " n=" << n;
+    EXPECT_EQ(br.messages, pr.messages);
+    EXPECT_EQ(e.recs, plain.recs) << "B=" << B;
+  };
+  for (std::size_t n : {stream.size(), stream.size() - 1, stream.size() / 2 + 3}) {
+    batched(std::integral_constant<std::size_t, 1>{}, n);
+    batched(std::integral_constant<std::size_t, 7>{}, n);
+    batched(std::integral_constant<std::size_t, 16>{}, n);
+  }
+}
+
+// Prefetch hooks are called for every frame of a batch before any of them is dispatched.
+TEST(Stream, BatchedCallsPrefetchHooksBeforeDispatch) {
+  Bytes buf;
+  for (int i = 0; i < 10; ++i) test::append_frame(buf, test::order_delete({}, static_cast<std::uint64_t>(i)));
+  struct Hooks {
+    std::string log;
+    void prefetch(const std::uint8_t*, std::size_t) { log += 'p'; }
+    void prefetch_order(const std::uint8_t*, std::size_t) { log += 'o'; }
+    void on(const OrderDelete&) { log += 'D'; }
+  } h;
+  const StreamResult r = parse_stream_batched<4>(buf.data(), buf.size(), h);
+  EXPECT_EQ(r.messages, 10u);
+  EXPECT_EQ(h.log, "ppppooooDDDD" "ppppooooDDDD" "ppooDD");
 }
 
 INSTANTIATE_TEST_SUITE_P(Seeds, RoundTrip, ::testing::Values(1u, 2u, 3u, 0xC0FFEEu, 20261212u));

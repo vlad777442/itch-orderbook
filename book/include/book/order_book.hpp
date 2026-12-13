@@ -119,6 +119,20 @@ class OrderBooks {
     return Status::kOk;
   }
 
+  // ------------------------------------------------------------------ prefetch hints
+  // Neither changes state. Stage 1 pulls in the ref's hash slot; stage 2 (after stage 1
+  // has landed) looks the ref up and pulls in its slab entry and its queue neighbours'
+  // entries, which unlink/relink will write.
+
+  void prefetch_ref(OrderRef ref) const noexcept { map_.prefetch(ref); }
+
+  void prefetch_order(OrderRef ref) const noexcept {
+    const std::uint32_t idx = map_.find(ref);
+    if (idx == OrderMap::kNone) return;
+    const Order& o = slab_[idx];
+    __builtin_prefetch(&o, 1, 3);
+  }
+
   // ------------------------------------------------------------------ queries
 
   [[nodiscard]] Quote best(Locate loc, Side side) const noexcept {
@@ -202,8 +216,17 @@ class OrderBooks {
     if (b.asks.capacity() < level_reserve_) b.asks.reserve(level_reserve_);
   }
 
+  // lower_bound by key. Most activity is within a few levels of the inside (the back), so
+  // scan the last kScan levels first and binary-search the rest only when needed.
   [[nodiscard]] static std::vector<Level>::iterator find_level(std::vector<Level>& lv, std::uint32_t key) noexcept {
-    return std::lower_bound(lv.begin(), lv.end(), key, [](const Level& l, std::uint32_t k) { return l.key < k; });
+    constexpr std::size_t kScan = 8;
+    const std::size_t n = lv.size();
+    std::size_t i = n;
+    const std::size_t stop = n > kScan ? n - kScan : 0;
+    while (i > stop && lv[i - 1].key >= key) --i;
+    if (i > stop || stop == 0) return lv.begin() + static_cast<std::ptrdiff_t>(i);
+    return std::lower_bound(lv.begin(), lv.begin() + static_cast<std::ptrdiff_t>(stop), key,
+                            [](const Level& l, std::uint32_t k) { return l.key < k; });
   }
 
   // Append order idx (fields already set) to the tail of its level, creating the level.

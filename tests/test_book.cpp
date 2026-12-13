@@ -230,3 +230,39 @@ TEST(OrderBooksCapacity, LevelGrowthIsCounted) {
 }
 
 }  // namespace
+
+// ---- canonical hash
+
+#include "book/hash.hpp"
+
+namespace {
+
+TEST(BookHash, SameForBothImplementationsAndSensitiveToQueueOrder) {
+  using namespace book;
+  OrderBooks a(BookConfig{64, 4});
+  baseline::OrderBooks b;
+  auto load = [](auto& bk) {
+    ASSERT_EQ(bk.add(1, 3, Side::kBuy, 100, 10'0000), Status::kOk);
+    ASSERT_EQ(bk.add(2, 3, Side::kBuy, 200, 10'0000), Status::kOk);
+    ASSERT_EQ(bk.add(3, 3, Side::kSell, 50, 10'0100), Status::kOk);
+  };
+  load(a);
+  load(b);
+  const std::uint64_t ha = book_hash(a.snapshot(3));
+  EXPECT_EQ(ha, book_hash(b.snapshot(3)));
+  EXPECT_NE(ha, book_hash(BookSnap{}));
+
+  // Same levels and totals, different queue order: different hash.
+  OrderBooks c(BookConfig{64, 4});
+  ASSERT_EQ(c.add(2, 3, Side::kBuy, 200, 10'0000), Status::kOk);
+  ASSERT_EQ(c.add(1, 3, Side::kBuy, 100, 10'0000), Status::kOk);
+  ASSERT_EQ(c.add(3, 3, Side::kSell, 50, 10'0100), Status::kOk);
+  EXPECT_NE(ha, book_hash(c.snapshot(3)));
+
+  // Bids and asks are not interchangeable.
+  BookSnap s = a.snapshot(3);
+  std::swap(s.bids, s.asks);
+  EXPECT_NE(ha, book_hash(s));
+}
+
+}  // namespace

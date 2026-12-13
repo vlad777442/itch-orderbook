@@ -83,6 +83,29 @@ TYPED_TEST(FeedTest, AppliesAllBookMessageTypes) {
   EXPECT_EQ(b.flows(L).open(), b.open_shares(L));
 }
 
+// The optimized feed has prefetch hooks; the batched walk must give the same book.
+TEST(FeedBatched, SameBookAsPlainWalk) {
+  Bytes stream;
+  for (std::uint64_t r = 1; r <= 40; ++r) {
+    t::append_frame(stream, t::add_order(h(), r, r % 2 ? 'B' : 'S', 100, "X", static_cast<std::uint32_t>(10'0000 + (r % 5) * 100)));
+  }
+  for (std::uint64_t r = 1; r <= 40; r += 3) t::append_frame(stream, t::order_executed(h(), r, 30, r));
+  for (std::uint64_t r = 2; r <= 40; r += 4) t::append_frame(stream, t::order_replace(h(), r, 100 + r, 50, 10'0300));
+  for (std::uint64_t r = 3; r <= 40; r += 5) t::append_frame(stream, t::order_delete(h(), r));
+  t::append_frame(stream, t::order_delete(h(), 9999));  // unknown ref: prefetch must cope
+
+  OrderBooks a(BookConfig{256, 4}), b(BookConfig{256, 4});
+  Feed<OrderBooks> fa(a), fb(b);
+  itch::parse_stream(stream.data(), stream.size(), fa);
+  itch::parse_stream_batched<8>(stream.data(), stream.size(), fb);
+  EXPECT_EQ(a.snapshot(L), b.snapshot(L));
+  EXPECT_EQ(a.flows(L), b.flows(L));
+  EXPECT_EQ(fa.stats().ok(), fb.stats().ok());
+  // Unknown refs: 9999, plus deletes of 18 and 38, which were already replaced.
+  EXPECT_EQ(fa.stats().failed(), 3u);
+  EXPECT_EQ(fb.stats().failed(), 3u);
+}
+
 TYPED_TEST(FeedTest, CountsInvalidReferences) {
   this->push(t::order_delete(h(), 99));
   this->push(t::order_executed(h(), 99, 1, 1));
@@ -96,43 +119,72 @@ TYPED_TEST(FeedTest, CountsInvalidReferences) {
 }
 
 TYPED_TEST(FeedTest, CrossCheckOnlyDuringContinuousTrading) {
-  // Pre-market: a crossed book is not counted.
+  const FeedStats& st = this->feed.stats();
+
+  // Pre-market: a crossed book is not checked.
   this->push(t::system_event(h(), 'O'));
   this->push(t::trading_action(h(), "X", 'T', ""));
   this->push(t::add_order(h(), 1, 'B', 10, "X", 10'1000));
   this->push(t::add_order(h(), 2, 'S', 10, "X", 10'0000));
   this->run();
-  EXPECT_EQ(this->feed.stats().cross_checks, 0u);
+  EXPECT_EQ(st.cross_checks, 0u);
   EXPECT_FALSE(this->feed.continuous(L));
 
-  // Market hours + 'T': checked and counted.
+  // Market opens. The book is still crossed from pre-market: that is settling, not a violation.
   this->push(t::system_event(h(), 'Q'));
   this->push(t::add_order(h(), 3, 'B', 10, "X", 9'0000));
   this->run();
   EXPECT_TRUE(this->feed.continuous(L));
-  EXPECT_EQ(this->feed.stats().cross_checks, 1u);
-  EXPECT_EQ(this->feed.stats().crossed, 1u);
+  EXPECT_EQ(st.cross_checks, 0u);
+  EXPECT_EQ(st.crossed_settling, 1u);
+  EXPECT_EQ(st.crossed, 0u);
 
-  // Removing the crossing bid uncrosses; a bid at the ask price locks.
+  // The crossing bid leaves: the symbol settles and is checked from here on.
   this->push(t::order_delete(h(), 1));
-  this->push(t::add_order(h(), 4, 'B', 10, "X", 10'0000));
   this->run();
-  EXPECT_EQ(this->feed.stats().crossed, 1u);
-  EXPECT_EQ(this->feed.stats().locked, 1u);
+  EXPECT_EQ(st.settles, 1u);
+  EXPECT_EQ(st.cross_checks, 1u);
 
-  // Halted symbol: skipped again.
-  this->push(t::trading_action(h(), "X", 'H', "T1"));
-  this->push(t::add_order(h(), 5, 'B', 10, "X", 11'0000));
+  // A bid at the ask locks; a bid through the ask is now a violation.
+  this->push(t::add_order(h(), 4, 'B', 10, "X", 10'0000));
+  this->push(t::add_order(h(), 5, 'B', 10, "X", 10'0100));
   this->run();
-  EXPECT_EQ(this->feed.stats().cross_checks, 3u);
-  EXPECT_EQ(this->feed.stats().crossed, 1u);
+  EXPECT_EQ(st.locked, 1u);
+  EXPECT_EQ(st.crossed, 1u);
+  EXPECT_EQ(st.first_crossed[0].locate, L);
+  EXPECT_EQ(st.first_crossed[0].bid, 10'0100u);
+  EXPECT_EQ(st.first_crossed[0].ask, 10'0000u);
+  this->push(t::order_delete(h(), 5));
+  this->push(t::order_delete(h(), 4));
+  this->run();
+  EXPECT_EQ(st.cross_checks, 5u);
+
+  // Halted symbol: not checked.
+  this->push(t::trading_action(h(), "X", 'H', "T1"));
+  this->push(t::add_order(h(), 6, 'B', 10, "X", 11'0000));
+  this->run();
+  EXPECT_EQ(st.cross_checks, 5u);
+
+  // Resumption, as Nasdaq prints it: the cross (Q), H 'T', then trailing fills (C) at the
+  // cross price. Crossed while the fills arrive = settling; uncrossed afterwards = checked.
+  this->push(t::cross_trade(h(), 10, "X", 10'5000, 9, 'H'));
+  this->push(t::trading_action(h(), "X", 'T', ""));
+  this->push(t::order_executed_price(h(), 2, 5, 10, 'N', 10'5000));
+  this->push(t::order_executed_price(h(), 6, 5, 10, 'N', 10'5000));
+  this->run();
+  EXPECT_EQ(st.crossed_settling, 3u);
+  EXPECT_EQ(st.crossed, 1u);
+  this->push(t::order_executed_price(h(), 2, 5, 11, 'N', 10'5000));  // ask gone: uncrossed
+  this->run();
+  EXPECT_EQ(st.settles, 2u);
+  EXPECT_EQ(st.crossed, 1u);
+  EXPECT_EQ(st.cross_checks, 6u);
 
   // End of market hours.
-  this->push(t::trading_action(h(), "X", 'T', ""));
   this->push(t::system_event(h(), 'M'));
-  this->push(t::add_order(h(), 6, 'B', 10, "X", 12'0000));
+  this->push(t::add_order(h(), 7, 'B', 10, "X", 12'0000));
   this->run();
-  EXPECT_EQ(this->feed.stats().cross_checks, 3u);
+  EXPECT_EQ(st.cross_checks, 6u);
 }
 
 }  // namespace

@@ -73,6 +73,9 @@ class OrderMap {
     return val;
   }
 
+  // Hint: pull the key's home slot into cache ahead of a find/insert/erase.
+  void prefetch(std::uint64_t key) const noexcept { __builtin_prefetch(&slots_[home(key)], 1, 3); }
+
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
   [[nodiscard]] std::size_t capacity() const noexcept { return max_entries_; }
 

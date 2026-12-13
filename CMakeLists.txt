@@ -13,8 +13,11 @@ endif()
 option(SANITIZE "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(NATIVE "Optimize for the build host CPU (-march=native)" ON)
 option(ITCH_BUILD_TESTS "Build unit tests" ON)
+option(ITCH_BUILD_BENCH "Build benchmarks" ON)
 
-add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
+# Warnings for this project's code only (propagated through itch::itch), not for fetched deps.
+add_library(project_warnings INTERFACE)
+target_compile_options(project_warnings INTERFACE -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release" AND NATIVE)
   add_compile_options(-march=native)
@@ -40,4 +43,18 @@ if(ITCH_BUILD_TESTS)
   FetchContent_MakeAvailable(googletest)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(ITCH_BUILD_BENCH)
+  include(FetchContent)
+  FetchContent_Declare(
+    googlebenchmark
+    URL https://github.com/google/benchmark/archive/refs/tags/v1.8.3.tar.gz
+    URL_HASH SHA256=6bc180a57d23d4d9515519f92b0c83d61b05b5bab188961f36ac7b06b0d9e9ce)
+  set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+  set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
+  set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+  set(BENCHMARK_ENABLE_WERROR OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(googlebenchmark)
+  add_subdirectory(bench)
 endif()

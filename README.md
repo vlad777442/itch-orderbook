@@ -9,7 +9,7 @@ See [CLAUDE.md](CLAUDE.md) for the full design goals and rules.
 |-------|-------|-------|
 | 1 | Zero-copy ITCH 5.0 parser, message counter | done |
 | 2 | Baseline (`std::map`) and optimized book, property test, offline replay | done |
-| 3 | Validation against an independent parser, benchmarks | |
+| 3 | Validation against an independent parser (meatpy), benchmarks, golden hashes | done |
 | 4 | MoldUDP64 multicast, A/B arbitration, recovery | |
 | 5 | SPSC ring, hugepages, analytics | |
 
@@ -75,6 +75,16 @@ property test and `replay_offline --verify` drive them in lockstep.
 U removes the old order and adds the new ref at the back of the queue, so the order loses time
 priority even when price and size are unchanged.
 
+Two optimizations, each with an A/B benchmark below:
+- **Batched prefetch.** `itch::parse_stream_batched<8>` passes 8 frames to the feed's
+  prefetch hooks before dispatching any of them. The hooks pull in each ref's hash slot, then its
+  slab entry, so the cache misses of several messages overlap.
+- **Back-scan level lookup.** It scans the 8 levels nearest the inside before falling back to
+  binary search.
+
+`book/hash.hpp` defines the canonical book hash (FNV-1a over the full-depth snapshot, including
+queue order). It gives the same result for either book implementation.
+
 ## Tools
 
 - `itch_count <file> [--csv] [--no-warm]`: per-type message counts for a `.NASDAQ_ITCH50` file, along with
@@ -85,10 +95,25 @@ priority even when price and size are unchanged.
     per-symbol share conservation.
   - `--verify` runs both books in lockstep through one pass and compares the full depth of every
     symbol (each level, each order in queue order) plus share flows at every checkpoint.
+  - `--limit-mb N` replays only the first N MiB. `--limit-mb 1536 --verify` covers pre-market and
+    the open in about a minute.
+  - `--hash-out FILE [--symbols top100|all|SYM,..] [--hash-every N]` writes golden hashes: for each
+    selected symbol, the book hash after every N messages (default 10M) and after the last one, as
+    `<seq> <symbol> <locate> <hash>`. Here seq is the 1-based message number, which becomes the
+    MoldUDP64 sequence number in Phase 4.
+- `itch_trace <file> <SYMBOL> [--from HH:MM:SS] [--to ..]`: every message for one symbol, decoded.
+- `verify_counts.py <file>`: independent per-type counts and share totals using meatpy's
+  decoders. Its output diffs directly against `itch_count --csv`. Run it with
+  `python -I tools/verify_counts.py`, in a venv with `pip install meatpy`.
+- `bench/bench_book`: Google Benchmark covering the order map, a synthetic book workload, and
+  parsing and replay of an in-memory slice of real data (set `ITCH_FILE`; `ITCH_BENCH_MB`, default
+  1024).
+- `bench/latency_book <file> [--limit-mb N] [--cpu N]`: per-message book-update latency from
+  rdtsc, as p50/p90/p99/p99.9/p99.99/max by type.
 
 ## Tests
 
-`tests/` (GoogleTest, 78 tests, all passing under ASan + UBSan):
+`tests/` (GoogleTest, 81 tests, all passing under ASan + UBSan):
 
 - Field-level decoding of every message type, including one Add Order written as literal bytes,
   independent of the test encoder.
@@ -108,7 +133,12 @@ priority even when price and size are unchanged.
   - It was mutation-checked: two injected bugs (a partial execution that skips the level total, and
     a replace that keeps queue position) both fail within the first seed.
 - Feed: ITCH bytes → parser → feed → book for both books, including the F→add and C→execute
-  routing and the rule that crossed books are only checked during continuous trading.
+  routing and the rule that crossed books are only checked during continuous trading. This
+  includes the settling window after a halt resumes.
+- Batched parsing: identical dispatch to `parse_stream` for batch sizes 1, 7 and 16, including
+  stopping at a partial frame. Hook ordering is checked, and the feed produces the same book
+  either way.
+- Book hash: identical for both implementations, and changes with queue order and with side.
 
 ## Measurements
 
@@ -124,18 +154,67 @@ Data: `01302020.NASDAQ_ITCH50` (Jan 30 2020, 12,952,050,754 bytes).
 | Check | Result |
 |-------|--------|
 | Messages parsed | 423,285,709; 0 unknown types, 0 bad lengths, 0 trailing bytes, 0 timestamp regressions |
+| Per-type counts vs meatpy (`verify_counts.py`) | identical for all 23 types, with 0 size mismatches against meatpy's struct layouts |
+| Share totals vs meatpy | identical: added 85,301,854,269 (A+F+U), executed 976,602,228 (E+C), cancelled 2,246,796,212 (X) |
 | Book operations (A+F+E+C+X+D+U) | 417,219,234, all valid: 0 unknown refs, 0 executions/cancels larger than the order |
 | Optimized vs baseline (`--verify`, 49 checkpoints every 256 MiB) | identical full depth for every symbol at every checkpoint, up to 8,900 non-empty books and 1,922,554 resting orders at one checkpoint |
 | Share conservation per symbol | holds for all symbols |
+| Crossed or locked book during continuous trading | 0 crossed and 0 locked in 400,398,969 checks |
+| Settling after the open or a resume | 8,887 settles. 458 crossed checks fell inside a settling window, which is expected (see below) |
 | Peak live orders | 1,925,638 (slab capacity 8,388,608) |
-| Crossed inside market during continuous trading | 458 checks found a crossed book. The first 64 are all one symbol (DTSS, 09:52:29.89, bid 4.82 > ask 3.25). Not yet explained: see Phase 3 |
+| Golden hashes (`--symbols top100`) | 100 symbols (26.3% of book messages) × 43 checkpoints = 4,300 lines |
 
-Per-type counts (`itch_count`) have not yet been compared with an independent parser (Phase 3).
+**Why 458 crossed checks are expected.** The first version of the cross check reported 458 crossed
+books. Every one came from the same pattern, which `itch_trace` showed in DTSS:
+1. DTSS hit an LULD pause at 09:42:29 (`H state=P reason=LUDP`), and buy orders at 4.82 queued
+   against sells at 3.25.
+2. At 09:52:29.890260 Nasdaq printed the reopening cross: a Q cross trade of 22,551 @ 4.11 (type
+   H) together with the first three C fills.
+3. Then came `H state=T`, followed by about 60 more `C printable=N` fills at 4.11 over the next
+   ~320 µs.
 
-### Throughput (single runs, before any optimization)
+The book is legitimately crossed until those trailing fills arrive. The feed now treats each
+symbol as "settling" from the open or a resume until its book is first seen uncrossed. With that
+rule, the rest of the day has no crossed books.
 
-| What | Time | Rate |
-|------|------|------|
-| Parse only (`itch_count`, pages pre-touched) | 6.5 s and 12.7 s on two runs | 65.4 and 33.4 M msg/s |
-| Parse + optimized book (`replay_offline`) | 95.7 s | 4.4 M msg/s, 226 ns/msg |
-| Parse + `std::map` baseline (`replay_offline --book baseline`) | 434.4 s | 1.0 M msg/s, 1026 ns/msg |
+### Throughput and latency
+
+Benchmarks were pinned to one core (`taskset -c 6`). Google Benchmark reports medians of 3–5
+repetitions. Real-data benchmarks use the first 1 GiB of the file held in memory. The machine is shared, so changes are only compared within interleaved A/B runs.
+
+| Benchmark | Result |
+|-----------|--------|
+| Parse only, real data (`BM_Parse_RealData`) | 127 M msg/s, 3.7 GiB/s (7.8 ns/msg) |
+| Order map find hit: 1K / 64K / 2M entries | 3.2 / 2.8 / 7.8 ns |
+| Order map insert+erase: 1K / 64K / 2M entries | 4.5 / 6.7 / 32.5 ns per op |
+| Full day, optimized book (`replay_offline`, batched, 2 runs) | 66.7 s and 67.6 s, 6.3 M msg/s (158 ns/msg) |
+| Full day, `std::map` baseline (`--book baseline`, 1 run, Phase 2) | 434.4 s, 1.0 M msg/s |
+
+Optimization A/B. Each variant is a separate binary, alternated 3 times on the same core:
+
+| Change | Benchmark | Before | After |
+|--------|-----------|--------|-------|
+| Batched prefetch, batch 8 vs plain walk (same run) | real replay | 5.97 M/s | 7.30 M/s (+22%) |
+| Batch size 1 / 4 / 8 / 16 / 32 | real replay | 6.09 / 7.18 / 7.30 / 6.79 / 7.23 M/s | 8 chosen |
+| Back-scan level lookup vs binary search | real replay, plain | 5.94–6.06 M/s | 6.48–6.62 M/s (+8%) |
+| | real replay, batched 8 | 7.30–7.38 M/s | 8.09–8.17 M/s (+10%) |
+| | synthetic, 1M orders / 5,000 symbols | 5.67–6.04 M/s | 6.17–6.30 M/s (+5%) |
+| Identity hash vs Fibonacci (rejected) | real replay | 6.49 M/s | 1.77 M/s: dense refs form long probe runs |
+
+Per-message book-update latency (`latency_book`, first 2 GiB = 67.8M book messages, TSC at 2.394 GHz,
+unbatched). Each value includes about 12 ns of rdtsc/rdtscp overhead:
+
+| Type | Count | p50 | p90 | p99 | p99.9 | p99.99 |
+|------|-------|-----|-----|-----|-------|--------|
+| A | 29,322,675 | 148 ns | 263 ns | 485 ns | 737 ns | 5.0 µs |
+| D | 27,854,980 | 183 ns | 355 ns | 607 ns | 882 ns | 5.1 µs |
+| U | 6,530,826 | 318 ns | 582 ns | 1022 ns | 1678 ns | 11.3 µs |
+| E | 1,081,047 | 160 ns | 326 ns | 584 ns | 853 ns | 4.5 µs |
+| X | 1,915,188 | 60 ns | 231 ns | 429 ns | 662 ns | 1.1 µs |
+| all | 67,797,355 | 158 ns | 356 ns | 649 ns | 1100 ns | 5.5 µs |
+
+Most of the remaining cost is DRAM misses: about 100 ns each on this machine, for the hash slot,
+the slab entry and queue neighbours. Batching overlaps these misses for throughput but cannot
+lower the latency of a single message. Hugepages (Phase 5) are the next lever. The rare
+multi-millisecond maxima are not explained yet; likely candidates are page faults or preemption
+on this shared host.

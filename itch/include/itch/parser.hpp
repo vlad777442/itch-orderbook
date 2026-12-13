@@ -13,6 +13,8 @@
 //
 // Optional hooks:
 //   void on_error(ParseError, const std::uint8_t* body, std::size_t len)
+//   void prefetch(const std::uint8_t* body, std::size_t len)        (parse_stream_batched)
+//   void prefetch_order(const std::uint8_t* body, std::size_t len)  (parse_stream_batched)
 //
 // Framing: the same "2-byte big-endian length, then body" layout is used by the
 // .NASDAQ_ITCH50 files and by MoldUDP64 message blocks, so parse_stream serves both.
@@ -118,6 +120,50 @@ inline StreamResult parse_stream(const std::uint8_t* buf, std::size_t len, H& h)
       ++r.errors;
     }
     off += 2 + n;
+  }
+  r.consumed = off;
+  return r;
+}
+
+// Same result as parse_stream, but frames are processed in batches of B: first every frame
+// in the batch is passed to h.prefetch, then to h.prefetch_order, then all are dispatched
+// in order. The hooks may only issue prefetches (no state changes), so the handler sees
+// exactly the same on() calls as with parse_stream. Their purpose is to overlap the cache
+// misses of B messages instead of taking them one at a time. A handler without hooks gets
+// plain dispatch.
+template <std::size_t B = 16, class H>
+inline StreamResult parse_stream_batched(const std::uint8_t* buf, std::size_t len, H& h) noexcept {
+  static_assert(B >= 1);
+  StreamResult r;
+  std::size_t off = 0;
+  const std::uint8_t* body[B];
+  std::size_t blen[B];
+  for (;;) {
+    std::size_t n = 0;
+    std::size_t next = off;
+    while (n < B && len - next >= 2) {
+      const std::size_t fl = load_be16(buf + next);
+      if (len - next - 2 < fl) break;  // partial frame
+      body[n] = buf + next + 2;
+      blen[n] = fl;
+      ++n;
+      next += 2 + fl;
+    }
+    if (n == 0) break;
+    if constexpr (requires(H& hh) { hh.prefetch(body[0], blen[0]); }) {
+      for (std::size_t i = 0; i < n; ++i) h.prefetch(body[i], blen[i]);
+    }
+    if constexpr (requires(H& hh) { hh.prefetch_order(body[0], blen[0]); }) {
+      for (std::size_t i = 0; i < n; ++i) h.prefetch_order(body[i], blen[i]);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      if (dispatch(body[i], blen[i], h)) {
+        ++r.messages;
+      } else {
+        ++r.errors;
+      }
+    }
+    off = next;
   }
   r.consumed = off;
   return r;
