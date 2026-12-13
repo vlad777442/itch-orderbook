@@ -8,7 +8,7 @@ See [CLAUDE.md](CLAUDE.md) for the full design goals and rules.
 | Phase | Scope | State |
 |-------|-------|-------|
 | 1 | Zero-copy ITCH 5.0 parser, message counter | done |
-| 2 | Baseline (`std::map`) and optimized book | next |
+| 2 | Baseline (`std::map`) and optimized book, property test, offline replay | done |
 | 3 | Validation against an independent parser, benchmarks | |
 | 4 | MoldUDP64 multicast, A/B arbitration, recovery | |
 | 5 | SPSC ring, hugepages, analytics | |
@@ -50,14 +50,45 @@ auto r = itch::parse_stream(data, size, book);  // r.consumed, r.messages, r.err
 Frames whose length does not match the type's fixed ITCH 5.0 size, and unknown type bytes, are reported and
 skipped. A partial trailing frame stops the walk, and `consumed` says where to resume.
 
+## Book (`book/`)
+
+Both books expose the same operations: `add`, `execute` (E/C), `cancel` (X), `remove` (D) and
+`replace` (U). Each returns a `Status`, and any status other than `kOk` leaves the book unchanged.
+They also answer the same queries: `best`, `flows`, `open_shares` and `snapshot`. This lets the
+property test and `replay_offline --verify` drive them in lockstep.
+
+- `book/order_book.hpp`: the optimized book.
+  - Orders sit in a 32-byte slab preallocated at startup, with intrusive prev/next FIFO links and a
+    free list.
+  - Order refs map to slab slots through `book/order_map.hpp`, an open-addressing table with
+    linear probing, ≤50% load and backward-shift deletion (no tombstones).
+  - Each side is a sorted `std::vector` of 24-byte levels with the best price at the back.
+  - Per-symbol state is an array indexed by stock locate.
+  - Nothing on the hot path allocates except a level vector outgrowing its reserve, and that is counted.
+- `book/baseline/`: the `std::map` + `std::list` + `std::unordered_map` reference book. Used only by
+  tests and verification.
+- `book/feed.hpp`: the ITCH handler.
+  - Maps A/F/E/C/X/D/U onto the book and counts P/Q/B trades.
+  - Tracks system events (market hours) and per-symbol trading state (H).
+  - Checks for crossed or locked books after each update, only during continuous trading.
+
+U removes the old order and adds the new ref at the back of the queue, so the order loses time
+priority even when price and size are unchanged.
+
 ## Tools
 
 - `itch_count <file> [--csv] [--no-warm]`: per-type message counts for a `.NASDAQ_ITCH50` file, along with
   framing errors and timestamp regressions. Used for the count check against RITCH or meatpy.
+- `replay_offline <file> [--book opt|baseline] [--verify] [--checkpoint-mb N]`: rebuilds every
+  symbol's book.
+  - Reports book-operation results, crossed/locked counts with the first crossed events, and
+    per-symbol share conservation.
+  - `--verify` runs both books in lockstep through one pass and compares the full depth of every
+    symbol (each level, each order in queue order) plus share flows at every checkpoint.
 
 ## Tests
 
-`tests/` (GoogleTest, 39 tests, all passing under ASan + UBSan):
+`tests/` (GoogleTest, 78 tests, all passing under ASan + UBSan):
 
 - Field-level decoding of every message type, including one Add Order written as literal bytes,
   independent of the test encoder.
@@ -65,6 +96,19 @@ skipped. A partial trailing frame stops the walk, and `consumed` says where to r
 - Framing: partial frames at every cut point, bad frames skipped.
 - Seeded randomized round-trip: 5 seeds × 20,000 random messages over all 23 types, encoded, framed and
   parsed. Every field must match, both as one buffer and when fed in random 1–300-byte chunks.
+- Book behaviour, typed over both implementations: price ordering, FIFO, partial and full
+  execution, replace losing priority, rejected operations leaving the book unchanged, extreme prices.
+- Order map: 4 seeds × 200,000 insert/erase steps on a nearly full 64-entry table, checked against
+  `std::unordered_map`.
+- **Property test**: 7 seeds × 20,000 random operations, including invalid ones (duplicate and
+  unknown refs, oversize and zero-share reductions, zero-share adds and replaces).
+  - After every operation both books must return the same status and have identical full-depth
+    snapshots, best quotes and share flows.
+  - Shares must be conserved in each.
+  - It was mutation-checked: two injected bugs (a partial execution that skips the level total, and
+    a replace that keeps queue position) both fail within the first seed.
+- Feed: ITCH bytes → parser → feed → book for both books, including the F→add and C→execute
+  routing and the rule that crossed books are only checked during continuous trading.
 
 ## Measurements
 

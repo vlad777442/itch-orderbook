@@ -6,20 +6,16 @@
 // the timed pass measures parsing, not disk I/O. Output is meant to be diffed against an
 // independent parser (RITCH / meatpy) for the per-type count check.
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
+#include <exception>
+#include <memory>
 #include <string_view>
 
 #include "itch/parser.hpp"
+#include "mapped_file.hpp"
 
 namespace {
 
@@ -99,35 +95,16 @@ int main(int argc, char** argv) {
   }
   if (path == nullptr) return usage(argv[0]);
 
-  const int fd = ::open(path, O_RDONLY);
-  if (fd < 0) {
-    std::fprintf(stderr, "open %s: %s\n", path, std::strerror(errno));
+  std::unique_ptr<tools::MappedFile> file;
+  try {
+    file = std::make_unique<tools::MappedFile>(path);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "%s\n", e.what());
     return 1;
   }
-  struct stat st {};
-  if (::fstat(fd, &st) != 0) {
-    std::fprintf(stderr, "fstat %s: %s\n", path, std::strerror(errno));
-    return 1;
-  }
-  const auto size = static_cast<std::size_t>(st.st_size);
-  if (size == 0) {
-    std::fprintf(stderr, "%s is empty\n", path);
-    return 1;
-  }
-  void* map = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-  if (map == MAP_FAILED) {
-    std::fprintf(stderr, "mmap %s: %s\n", path, std::strerror(errno));
-    return 1;
-  }
-  ::close(fd);
-  ::madvise(map, size, MADV_SEQUENTIAL);
-  const auto* buf = static_cast<const std::uint8_t*>(map);
-
-  if (warm) {
-    volatile std::uint8_t sink = 0;
-    const long page = ::sysconf(_SC_PAGESIZE);
-    for (std::size_t off = 0; off < size; off += static_cast<std::size_t>(page)) sink = sink ^ buf[off];
-  }
+  if (warm) file->prefault();
+  const std::uint8_t* buf = file->data();
+  const std::size_t size = file->size();
 
   Counter c;
   const auto t0 = std::chrono::steady_clock::now();
@@ -162,6 +139,5 @@ int main(int argc, char** argv) {
                secs > 0 ? static_cast<double>(r.consumed) / secs / 1e9 : 0.0,
                warm ? "pages pre-touched" : "cold, includes page faults");
 
-  ::munmap(map, size);
   return (r.errors == 0 && r.consumed == size) ? 0 : 3;
 }
