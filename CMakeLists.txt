@@ -30,6 +30,7 @@ endif()
 
 add_subdirectory(itch)
 add_subdirectory(book)
+add_subdirectory(net)
 add_subdirectory(tools)
 
 if(ITCH_BUILD_TESTS)
