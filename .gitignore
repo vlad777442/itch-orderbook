@@ -1,0 +1,16 @@
+# Build trees (may be symlinks to tmpfs)
+build
+build/
+build-*
+build-*/
+# Market data: decompress sample files here, never commit
+data/
+*.NASDAQ_ITCH50
+*.NASDAQ_ITCH50.gz
+# Golden hashes and local outputs
+golden*.txt
+# Editors
+.vscode/
+.idea/
+compile_commands.json
+.cache/
