@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -166,6 +167,20 @@ inline bool read_all(int fd, void* p, std::size_t n) {
     n -= static_cast<std::size_t>(r);
   }
   return true;
+}
+
+// Prefer memory on the NUMA node of the CPU this thread runs on, through a task memory
+// policy without MPOL_F_MOF. Besides placement, this opts the process out of automatic NUMA
+// balancing: its periodic scan (task_numa_work) unmaps chunks of the address space in the
+// task's own context, which showed up as ~5 ms stalls every ~0.4 s, longer than a 208 KB
+// socket buffer covers. Returns the node, or -1 if the policy could not be set.
+inline int prefer_local_numa_node() {
+  unsigned cpu = 0, node = 0;
+  if (::syscall(SYS_getcpu, &cpu, &node, nullptr) != 0) return -1;
+  unsigned long mask = 1ul << node;
+  constexpr int kMpolPreferred = 1;  // MPOL_PREFERRED
+  if (::syscall(SYS_set_mempolicy, kMpolPreferred, &mask, sizeof(mask) * 8) != 0) return -1;
+  return static_cast<int>(node);
 }
 
 }  // namespace net

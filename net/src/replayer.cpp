@@ -257,6 +257,8 @@ int main(int argc, char** argv) {
   if (!o.path) return usage(argv[0]);
 
   try {
+    const int node = net::prefer_local_numa_node();  // before any thread or big allocation
+    std::fprintf(stderr, "[replayer] memory policy: prefer NUMA node %d (NUMA balancing off)\n", node);
     const tools::MappedFile file(o.path);
     const std::size_t size = o.limit && o.limit < file.size() ? o.limit : file.size();
     file.prefault(size);
@@ -293,7 +295,8 @@ int main(int argc, char** argv) {
     const std::int64_t interval = o.pps > 0 ? static_cast<std::int64_t>(1e9 / o.pps) : 0;
     std::int64_t next_ns = now_ns();
     std::uint8_t pkt[net::kMaxPacket];
-    std::uint64_t seq = 1, packets = 0;
+    std::uint64_t seq = 1, packets = 0, pacing_resets = 0;
+    constexpr std::int64_t kMaxBurst = 16;  // packets per line sent back to back at most to catch up
     std::size_t off = 0;
     while (seq <= d.messages) {
       net::PacketBuilder pb(pkt, sizeof pkt, session, seq);
@@ -305,7 +308,13 @@ int main(int argc, char** argv) {
       }
       const std::size_t len = pb.finish();
       if (interval > 0) {
-        while (now_ns() < next_ns) {
+        std::int64_t now = now_ns();
+        while (now < next_ns) now = now_ns();
+        // If the sender itself was held up, do not repay the whole debt in one burst: a burst
+        // longer than the receiver's socket buffer is lost on both lines at once.
+        if (now - next_ns > kMaxBurst * interval) {
+          next_ns = now - kMaxBurst * interval;
+          ++pacing_resets;
         }
         next_ns += interval;
       }
@@ -330,10 +339,10 @@ int main(int argc, char** argv) {
     }
     sh.sending_done.store(true);
     std::fprintf(stderr, "[replayer] sent %llu messages in %llu packets/line in %.2f s (%.0f pkt/s, %.2f M msg/s); "
-                         "send errors %llu\n",
+                         "send errors %llu, pacing resets %llu\n",
                  static_cast<unsigned long long>(d.messages), static_cast<unsigned long long>(packets), secs,
                  static_cast<double>(packets) / secs, static_cast<double>(d.messages) / secs / 1e6,
-                 static_cast<unsigned long long>(send_errors));
+                 static_cast<unsigned long long>(send_errors), static_cast<unsigned long long>(pacing_resets));
     for (const auto* p : {&ia, &ib}) {
       const net::FaultStats& f = p->stats();
       std::fprintf(stderr, "[replayer] line %c: in %llu sent %llu dropped %llu duplicated %llu reordered %llu\n",

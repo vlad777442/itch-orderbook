@@ -219,8 +219,7 @@ class Arbiter {
 
   template <class Deliver>
   void drain(Deliver& deliver) {
-    if (paused_) return;
-    for (std::size_t k = drain_budget_; k != 0 && held_now_ != 0; --k) {
+    for (std::size_t k = drain_budget_; k != 0 && held_now_ != 0 && !paused_; --k) {  // deliver may pause
       Slot& s = slots_[next_ & mask_];
       if (s.buf == kNoBuffer || s.seq != next_) return;
       deliver(next_, bufs_[s.buf].data + s.off, s.len);

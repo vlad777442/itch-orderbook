@@ -10,7 +10,7 @@ See [CLAUDE.md](CLAUDE.md) for the full design goals and rules.
 | 1 | Zero-copy ITCH 5.0 parser, message counter | done |
 | 2 | Baseline (`std::map`) and optimized book, property test, offline replay | done |
 | 3 | Validation against an independent parser (meatpy), benchmarks, golden hashes | done |
-| 4 | MoldUDP64 multicast, A/B arbitration, recovery | |
+| 4 | MoldUDP64 multicast, A/B arbitration, recovery | done |
 | 5 | SPSC ring, hugepages, analytics | |
 
 ## Build
@@ -85,6 +85,64 @@ Two optimizations, each with an A/B benchmark below:
 `book/hash.hpp` defines the canonical book hash (FNV-1a over the full-depth snapshot, including
 queue order). It gives the same result for either book implementation.
 
+## Network (`net/`)
+
+- `moldudp64.hpp`: header encode/decode, message-block iteration, packet builder. ITCH frames
+  are copied verbatim, so a frame's 2-byte length is the MoldUDP64 message length.
+- `arbiter.hpp`: one `next_expected` for both lines. The first copy of a message from any source
+  (A, B, retransmit) is delivered and later copies are dropped. Out-of-order messages wait in a
+  bounded per-message window that points into ref-counted, pooled packet buffers, so there is no
+  copy and no allocation per packet. `gap()` reports what is missing. A drain budget plus
+  `pump()` releases a large backlog in slices between socket polls. `pause` and `resync(N)` are
+  for snapshot recovery.
+- `fault.hpp`: per-line seeded drop / duplicate / reorder (holds a packet back 1–8 packets).
+- `snapshot.hpp`: a checksummed snapshot of all books (each level's orders oldest first, so time
+  priority survives), the stock directory, system and trading states, as of sequence N.
+  `SnapshotLoader` applies it in bounded steps.
+- `itch_replayer <file>`: sends the file as MoldUDP64 with sequence = message number, so the
+  golden hashes line up. It uses two loopback multicast groups with independently seeded
+  faults (`--drop/--reorder/--dup P --seed S`), paced by `--pps` per line, and ends the session
+  with an end-of-session packet that announces the last sequence. It also runs:
+  - a UDP retransmit server, driven by a sparse seq→offset index. `--retx-drop P` ignores
+    requests (seeded) and `--retx-window N` keeps only recent data, to force the fallback;
+  - a TCP snapshot server: a replica book follows the sender, and a request for "as of ≥ S"
+    gets a snapshot at the replica's position.
+- `itch_receiver [--golden FILE]`: non-blocking `recvmmsg` busy-poll on A, B and the retransmit
+  socket, feeding the arbiter, then the feed, then the books. Recovery for a gap that both
+  lines lost:
+  1. After `--gap-timeout-us` (1 ms), request a retransmission. Re-request every 5 ms while the
+     gap stays put.
+  2. After 4 attempts, fetch a snapshot as of ≥ the highest announced sequence, asynchronously,
+     while both lines keep draining into the window.
+  3. Pause delivery, load the snapshot in slices, then `resync(N)` and deliver the buffered
+     messages after N.
+
+  The receiver compares each golden checkpoint's book hashes as the sequence passes it. It
+  freezes delivery at that sequence and hashes 2 symbols per loop iteration, walking the live
+  book without allocating. Checkpoints jumped over by a snapshot are counted as skipped. The run passes only with 0
+  mismatches, 0 failed book operations, a complete session and at least half the checkpoints
+  actually compared.
+
+**Keeping the poll loop short.** Without root, `net.core.rmem_max` caps each socket buffer at
+208 KB, about 90 full packets or 3.7 ms at 25k packets/s. A longer pause in the receiver loses
+the same packets on *both* lines, and that is a gap only recovery can fix. The receiver reports
+its longest loop iteration, which led to four fixes:
+
+| Stall | Found as | Fix |
+|-------|----------|-----|
+| Automatic NUMA balancing (`kernel.numa_balancing=1`) | ~5.3 ms every ~0.4 s, at random points in the loop; a pinned busy loop with little memory showed none | Task memory policy `MPOL_PREFERRED` on the local node, without `MPOL_F_MOF`, so the balancer skips the process. No privileges needed; both tools do it |
+| Golden checkpoint comparison | 24 ms per checkpoint: snapshot copies, then FNV over 100 deep books | Allocation-free hash over the live book (12 ms), then spread over loop iterations with delivery paused |
+| Snapshot apply (34 MB, 1.7M orders mid-day) | ~1 s blocking; every snapshot made the next gap | Asynchronous fetch, checksum computed as bytes arrive, stepwise reset and load with delivery paused, then budgeted release of the backlog |
+| Arbiter window too small for a snapshot | window overflow: the snapshot was stale on arrival | 2^22-message window (~3.5 s at the day's average rate), buffer pool sized separately |
+
+On the first 1.5 GiB at 25k packets/s per line, these took the longest iteration from 24.6 ms
+to 1.86 ms and the clean run from 107 recovered gaps to 0.
+
+```bash
+./build/net/itch_receiver --golden golden.txt --cpu 2 &
+taskset -c 4-9 ./build/net/itch_replayer data/<file> --pps 25000 --drop 0.001 --reorder 0.001 --dup 0.001 --seed 1
+```
+
 ## Tools
 
 - `itch_count <file> [--csv] [--no-warm]`: per-type message counts for a `.NASDAQ_ITCH50` file, along with
@@ -113,7 +171,7 @@ queue order). It gives the same result for either book implementation.
 
 ## Tests
 
-`tests/` (GoogleTest, 81 tests, all passing under ASan + UBSan):
+`tests/` (GoogleTest, 104 tests, all passing under ASan + UBSan):
 
 - Field-level decoding of every message type, including one Add Order written as literal bytes,
   independent of the test encoder.
@@ -139,6 +197,18 @@ queue order). It gives the same result for either book implementation.
   stopping at a partial frame. Hook ordering is checked, and the feed produces the same book
   either way.
 - Book hash: identical for both implementations, and changes with queue order and with side.
+- MoldUDP64 round trip and truncation. Arbiter: in-order, A/B duplicates, hold and drain, tail gap
+  announced by end-of-session, window overflow, resync (inside and beyond the window), drain
+  budget, pause, wrong session.
+  - **Arbiter under faults**: 5 seeds × 50,000 messages over two lines at 5% drop / reorder /
+    duplicate each. Gaps are repaired with retransmissions packetized differently from the
+    originals. Delivery must be exactly once, in order and byte-exact, with no buffer leaked.
+    Mutation-checked: skipping the drain after an in-order message fails 6 tests.
+- Snapshot: taken mid-stream and restored (at once, or in 7-unit steps) into a feed with unrelated
+  state. Both feeds then process 5,000 more messages and must stay identical: books, hashes,
+  trading states and conservation. Corrupt, truncated and bad-magic snapshots are rejected without
+  changing state. Mutation-checked: reversed queue order in the encoder fails. Reset returns every
+  slab slot.
 
 ## Measurements
 
@@ -176,6 +246,46 @@ books. Every one came from the same pattern, which `itch_trace` showed in DTSS:
 The book is legitimately crossed until those trailing fills arrive. The feed now treats each
 symbol as "settling" from the open or a resume until its book is first seen uncrossed. With that
 rule, the rest of the day has no crossed books.
+
+### Network: full day over loopback multicast
+
+All 423,285,709 messages went out as MoldUDP64 on two loopback multicast groups at 25,000 packets/s
+per line (9,019,653 packets per line, about 47 messages per packet, about 1.17 M msg/s, 361–363 s
+per run). The receiver was pinned to CPU 12 and the replayer to CPUs 4–9. Each run was compared
+on the fly against the golden hashes of the clean offline replay: 100 symbols × 43 checkpoints
+(every 10M messages and the last one). Faults are per line, with independent seeds (`seed*2+1`
+for A, `seed*2+2` for B). One run each:
+
+| Run | Faults per line (drop / reorder / dup) | Injected drops A + B | Gaps lost on both lines | Retransmit requests | Snapshots | Checkpoints matched | Book ops failed | Longest loop iteration |
+|-----|-----|-----|-----|-----|-----|-----|-----|-----|
+| clean | 0 | 0 | 0 | 0 | 0 | **43 / 43** | 0 | 2.11 ms |
+| seed 1 | 0.1% / 0.1% / 0.1% | 17,940 | 7 | 7 | 0 | **43 / 43** | 0 | 2.07 ms |
+| seed 2 | 0.1% / 0.1% / 0.1% | 17,939 | 252 | 252 | 0 | **43 / 43** | 0 | 76.67 ms (see below) |
+| seed 3 | 0.1% / 0.1% / 0.1% | 17,908 | 6 | 6 | 0 | **43 / 43** | 0 | 2.40 ms |
+| seed 4, all retransmit requests ignored | 0.1% / 0.1% / 0.1% | 18,224 | 4 | 16 (refused) | 4 | **43 / 43** | 0 | 2.90 ms |
+
+- In every run the session completed, there were 0 hash mismatches, 0 parse errors, and 0 crossed
+  or locked books. In the four runs without snapshots, all 423,285,709 messages were delivered
+  exactly once and in order, and all 417,219,234 book operations succeeded.
+- **Seed 2**: one loop iteration took 76.7 ms, during which the receiver did none of its own
+  recovery work. It was classed as "other", and the run had 1,735 involuntary context switches,
+  so this is most likely preemption on this shared host. Both lines lost about 3,900 packets each
+  while it lasted, and 252 retransmit requests repaired them.
+- **Snapshot fallback** (seed 4, `--retx-drop 1.0`): each of the 4 double losses went through 4
+  refused requests and then a TCP snapshot.
+  - The snapshots held 1.74–1.78M orders (about 34 MB) and took 1.06–1.20 s end to end,
+    0.49–0.54 s of that loading in steps.
+  - Meanwhile 1.27–1.44M messages were buffered in the window and applied after N.
+  - No checkpoint fell inside a jumped range, so all 43 were compared.
+  - 99,977 messages were never delivered, because the snapshots stood in for them. The 4
+    snapshots were as of seq 99,939,753 / 108,741,121 / 111,119,745 / 342,246,996.
+- `pacing resets` (11–723 per run) counts times the sender fell more than 16 packets behind its
+  schedule and dropped the debt instead of bursting. Effective rates were 24,818–24,998 packets/s.
+
+The clean run at 25k packets/s was lossless only after the stall fixes above. Before them, the
+same clean run recovered 1,322 gaps through retransmission, though it still matched 43/43. A
+forced-snapshot run fell into a snapshot loop: 262–393 snapshots, with only 1–28 of 43
+checkpoints compared.
 
 ### Throughput and latency
 

@@ -9,6 +9,7 @@
 // implementation hashes the same way. It allocates, so it is for checkpoints only.
 
 #include <cstdint>
+#include <utility>
 
 #include "book/types.hpp"
 
@@ -45,6 +46,29 @@ class Fnv1a64 {
   };
   side(0xB1D5, s.bids);
   side(0xA5C5, s.asks);
+  return h.value();
+}
+
+// Same value as book_hash(books.snapshot(loc)), computed by walking the live book: no
+// allocation and no copy. For books that offer visit_depth (the optimized book).
+template <class Books>
+[[nodiscard]] std::uint64_t book_hash_live(const Books& books, Locate loc) noexcept {
+  Fnv1a64 h;
+  for (const auto& [marker, side] : {std::pair{0xB1D5ull, Side::kBuy}, std::pair{0xA5C5ull, Side::kSell}}) {
+    h.u64(marker);
+    h.u64(books.level_count(loc, side));
+    books.visit_depth(
+        loc, side,
+        [&h](Price4 price, std::uint64_t shares, std::uint32_t count) {
+          h.u64(price);
+          h.u64(shares);
+          h.u64(count);
+        },
+        [&h](OrderRef ref, std::uint32_t shares) {
+          h.u64(ref);
+          h.u64(shares);
+        });
+  }
   return h.value();
 }
 

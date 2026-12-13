@@ -9,12 +9,18 @@
 //     --gap-timeout-us N              gap age before the first retransmit request (default 1000)
 //     --retx-timeout-us N             wait for a retransmission before asking again (default 5000)
 //     --retx-attempts N               requests per gap before falling back to a snapshot (default 4)
-//     --window N                      arbiter window, messages, power of two (default 2^18)
+//     --window N                      arbiter window, messages, power of two (default 2^22). It must
+//                                     cover the messages that arrive while a snapshot is fetched and
+//                                     loaded, or the snapshot is stale on arrival.
+//     --pool N                        packet buffers (default 2^18)
+//     --min-compared F                fail unless this fraction of golden checkpoints was actually
+//                                     compared, not skipped by a snapshot (default 0.5)
 //     --max-orders N                  book capacity (default 2^23)
 //     --idle-timeout-s N              give up after N s without packets (default 10)
 //     --drain-budget N                most held messages released per poll iteration (default 2048)
 //     --load-budget N                 snapshot orders loaded per poll iteration (default 2048)
 //     --cpu N                         pin to a CPU
+//     --no-numa-local                 keep the default memory policy (and automatic NUMA balancing)
 //
 // One thread busy-polls both lines and the retransmit socket with recvmmsg into arbiter
 // buffers. The arbiter delivers in sequence order straight into the book feed. Recovery
@@ -26,6 +32,7 @@
 // Exit code 0 only if the session completed and every compared checkpoint matched.
 
 #include <sched.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 
 #include <algorithm>
@@ -65,12 +72,15 @@ struct Options {
   std::int64_t gap_timeout_ns = 1'000'000;
   std::int64_t retx_timeout_ns = 5'000'000;
   unsigned retx_attempts = 4;
-  std::size_t window = std::size_t{1} << 18;
+  std::size_t window = std::size_t{1} << 22;  // ~3.5 s of the full day's average rate
+  std::size_t pool = std::size_t{1} << 18;    // packet buffers (1.5 KB each)
+  double min_compared = 0.5;
   std::size_t max_orders = std::size_t{1} << 23;
   unsigned idle_timeout_s = 10;
   std::size_t drain_budget = 2048;
   std::size_t load_budget = 2048;
   int cpu = -1;
+  bool numa_local = true;
 };
 
 struct Checkpoint {
@@ -106,7 +116,10 @@ struct Stats {
   std::uint64_t retx_requests = 0;
   std::uint64_t snapshots = 0;
   std::uint64_t snapshot_failures = 0;
-  std::uint64_t snapshots_stale = 0;  // arrived after the gap was already filled; discarded
+  std::uint64_t snapshots_stale = 0;
+  std::int64_t max_iter_ns = 0;  // longest poll-loop iteration (socket buffers must cover it)
+  std::uint64_t slow_iters = 0;  // iterations over 2 ms
+  std::uint64_t slow_by[4] = {};  // ... of which: golden check, snapshot fetch/load, backlog, other  // arrived after the gap was already filled; discarded
   std::uint64_t parse_errors = 0;
   std::uint64_t cp_matched = 0, cp_mismatched = 0, cp_skipped = 0;  // per checkpoint
   std::uint64_t sym_mismatches = 0;
@@ -116,7 +129,7 @@ class Receiver {
  public:
   explicit Receiver(const Options& o)
       : o_(o),
-        arb_(o.window, o.window + 256),
+        arb_(o.window, o.pool),
         books_(std::make_unique<book::OrderBooks>(book::BookConfig{o.max_orders, 64})),
         feed_(std::make_unique<book::Feed<book::OrderBooks>>(*books_, true)),
         fa_(net::multicast_receiver(o.a)),
@@ -131,20 +144,33 @@ class Receiver {
     const std::int64_t start = now_ns();
     std::int64_t last_packet = start;
     std::int64_t first_packet = 0;
-    while (!arb_.ended()) {
+    while (!arb_.ended() || checking_) {  // finish a comparison started by the last message
       const std::size_t got = poll(fa_.get(), 0) + poll(fb_.get(), 1) + poll(fr_.get(), 2);
+      if (checking_) check_step();
       if (arb_.backlog()) arb_.pump(deliver_);
       const std::int64_t now = now_ns();
+      if (prev_iter_ != 0) {
+        const std::int64_t d = now - prev_iter_;
+        if (d > stats_.max_iter_ns) stats_.max_iter_ns = d;
+        if (d > 2'000'000) {
+          ++stats_.slow_iters;
+          ++stats_.slow_by[iter_checked_ ? 0 : was_loading_ ? 1 : was_backlog_ ? 2 : 3];
+        }
+      }
+      iter_checked_ = false;
+      was_loading_ = loading_ || snap_fd_;
+      was_backlog_ = arb_.backlog();
+      prev_iter_ = now;
       if (got > 0) {
         last_packet = now;
         if (first_packet == 0) first_packet = now;
-      } else if (!arb_.backlog() && !loading_ && now - last_packet > static_cast<std::int64_t>(o_.idle_timeout_s) * 1'000'000'000) {
+      } else if (!arb_.backlog() && !loading_ && !checking_ && now - last_packet > static_cast<std::int64_t>(o_.idle_timeout_s) * 1'000'000'000) {
         std::fprintf(stderr, "[receiver] no packets for %u s; next expected %llu, announced %llu\n", o_.idle_timeout_s,
                      static_cast<unsigned long long>(arb_.next_expected()),
                      static_cast<unsigned long long>(arb_.announced()));
         break;
       }
-      if (arb_.have_session()) recover(now);
+      if (arb_.have_session() && !checking_) recover(now);
     }
     const double secs = static_cast<double>(now_ns() - (first_packet ? first_packet : start)) / 1e9;
     return report(secs);
@@ -183,24 +209,38 @@ class Receiver {
   // Called by the arbiter for each message, in sequence order.
   void deliver(std::uint64_t seq, const std::uint8_t* body, std::size_t len) {
     if (!itch::dispatch(body, len, *feed_)) ++stats_.parse_errors;
-    if (next_cp_ < cps_.size() && seq == cps_[next_cp_].seq) check(cps_[next_cp_++]);
+    if (next_cp_ < cps_.size() && seq == cps_[next_cp_].seq) {
+      // Freeze the books at this sequence and compare a few symbols per loop iteration,
+      // so the comparison never stalls socket draining.
+      checking_ = &cps_[next_cp_++];
+      check_pos_ = 0;
+      check_bad_ = 0;
+      arb_.set_paused(true);
+    }
   }
 
-  void check(const Checkpoint& cp) {
-    std::size_t bad = 0;
-    for (std::size_t i = 0; i < cp.expect.size(); ++i) {
-      const std::uint64_t h = book::book_hash(books_->snapshot(cp.expect[i].first));
-      if (h != cp.expect[i].second) {
+  // Compare up to kPerStep symbols of the pending checkpoint; resume delivery when done.
+  void check_step() {
+    constexpr std::size_t kPerStep = 2;
+    iter_checked_ = true;
+    const Checkpoint& cp = *checking_;
+    for (std::size_t k = 0; k < kPerStep && check_pos_ < cp.expect.size(); ++k, ++check_pos_) {
+      const auto [loc, want] = cp.expect[check_pos_];
+      const std::uint64_t h = book::book_hash_live(*books_, loc);
+      if (h != want) {
         if (stats_.sym_mismatches < 10) {
           std::fprintf(stderr, "[receiver] MISMATCH at seq %llu: %s locate %u hash %016llx, golden %016llx\n",
-                       static_cast<unsigned long long>(cp.seq), cp.names[i].c_str(), cp.expect[i].first,
-                       static_cast<unsigned long long>(h), static_cast<unsigned long long>(cp.expect[i].second));
+                       static_cast<unsigned long long>(cp.seq), cp.names[check_pos_].c_str(), loc,
+                       static_cast<unsigned long long>(h), static_cast<unsigned long long>(want));
         }
         ++stats_.sym_mismatches;
-        ++bad;
+        ++check_bad_;
       }
     }
-    (bad == 0 ? stats_.cp_matched : stats_.cp_mismatched)++;
+    if (check_pos_ < cp.expect.size()) return;
+    (check_bad_ == 0 ? stats_.cp_matched : stats_.cp_mismatched)++;
+    checking_ = nullptr;
+    arb_.set_paused(false);
   }
 
   void recover(std::int64_t now) {
@@ -253,7 +293,6 @@ class Receiver {
       net::store_be64(req, snap_want_);
       if (!net::write_all(snap_fd_.get(), req, 8)) throw std::runtime_error("send snapshot request");
       net::set_nonblocking(snap_fd_.get());
-      snap_buf_.assign(8, 0);
       snap_got_ = 0;
       snap_sized_ = false;
     } catch (const std::exception& e) {
@@ -267,18 +306,33 @@ class Receiver {
   bool poll_snapshot() {
     if (loading_) return load_step();
     if (!snap_fd_) return false;
-    const ssize_t r = ::recv(snap_fd_.get(), snap_buf_.data() + snap_got_, snap_buf_.size() - snap_got_, MSG_DONTWAIT);
+    std::uint8_t* dst = snap_sized_ ? snap_data_.get() : snap_hdr_;
+    const std::size_t want = snap_sized_ ? snap_size_ : sizeof snap_hdr_;
+    // At most 256 KB per call, so one call never stalls socket draining.
+    const std::size_t chunk = std::min<std::size_t>(want - snap_got_, 256 << 10);
+    const ssize_t r = ::recv(snap_fd_.get(), dst + snap_got_, chunk, MSG_DONTWAIT);
     if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return true;
     if (r <= 0) return finish_snapshot("connection closed early");
+    if (snap_sized_) {
+      // Checksum the body incrementally as it arrives (all but the trailing 8 bytes).
+      const std::size_t body = snap_size_ - 8;
+      const std::size_t lo = snap_got_, hi = std::min(snap_got_ + static_cast<std::size_t>(r), body);
+      if (hi > lo) snap_hash_ = net::detail::fnv(dst + lo, hi - lo, snap_hash_);
+    }
     snap_got_ += static_cast<std::size_t>(r);
-    if (snap_got_ < snap_buf_.size()) return true;
+    if (snap_got_ < want) return true;
     if (!snap_sized_) {
-      const std::uint64_t n = itch::load_be64(snap_buf_.data());
-      if (n > (std::uint64_t{1} << 34)) return finish_snapshot("snapshot size implausible");
-      snap_buf_.assign(n, 0);
+      const std::uint64_t n = itch::load_be64(snap_hdr_);
+      if (n < net::kSnapHeader + 8 || n > (std::uint64_t{1} << 34)) return finish_snapshot("snapshot size implausible");
+      if (n > snap_cap_) {
+        snap_data_.reset(new std::uint8_t[n]);  // uninitialized: no zero-fill pass
+        snap_cap_ = n;
+      }
+      snap_size_ = n;
       snap_got_ = 0;
       snap_sized_ = true;
-      return n == 0 ? finish_snapshot("empty snapshot") : true;
+      snap_hash_ = net::detail::kFnvBasis;
+      return true;
     }
     return finish_snapshot(nullptr);
   }
@@ -286,14 +340,12 @@ class Receiver {
   // Transfer complete (or failed): validate, then start loading in steps with delivery paused.
   bool finish_snapshot(const char* io_error) {
     snap_fd_ = net::Fd();
-    net::SnapshotInfo info;
-    if (!io_error && net::validate_snapshot(snap_buf_.data(), snap_buf_.size(), &info).empty() &&
-        info.seq < arb_.next_expected()) {
+    if (!io_error && itch::load_be64(snap_data_.get() + 12) < arb_.next_expected()) {
       // The gap was filled while the snapshot was in flight: the books are already past it.
       ++stats_.snapshots_stale;
       return false;
     }
-    const std::string err = io_error ? io_error : loader_.begin(snap_buf_.data(), snap_buf_.size(), *feed_);
+    const std::string err = io_error ? io_error : loader_.begin(snap_data_.get(), snap_size_, *feed_, &snap_hash_);
     if (!err.empty()) {
       ++stats_.snapshot_failures;
       std::fprintf(stderr, "[receiver] snapshot failed: %s\n", err.c_str());
@@ -346,6 +398,18 @@ class Receiver {
                 static_cast<unsigned long long>(stats_.packets[2]), static_cast<unsigned long long>(a.duplicates),
                 static_cast<unsigned long long>(a.held), static_cast<unsigned long long>(a.overflow),
                 static_cast<unsigned long long>(a.malformed));
+    std::printf("[receiver] poll loop: longest iteration %.2f ms, %llu over 2 ms (golden check %llu, snapshot %llu, "
+                "backlog %llu, other %llu)\n",
+                static_cast<double>(stats_.max_iter_ns) / 1e6, static_cast<unsigned long long>(stats_.slow_iters),
+                static_cast<unsigned long long>(stats_.slow_by[0]), static_cast<unsigned long long>(stats_.slow_by[1]),
+                static_cast<unsigned long long>(stats_.slow_by[2]), static_cast<unsigned long long>(stats_.slow_by[3]));
+    {
+      rusage ru{};
+      ::getrusage(RUSAGE_SELF, &ru);
+      std::printf("[receiver] process: %ld minor / %ld major page faults, %ld voluntary / %ld involuntary context "
+                  "switches\n", ru.ru_minflt, ru.ru_majflt, ru.ru_nvcsw, ru.ru_nivcsw);
+    }
+    if (stats_.pool_exhausted) std::printf("[receiver] packet pool exhausted %llu times\n", static_cast<unsigned long long>(stats_.pool_exhausted));
     std::printf("[receiver] recovery: %llu gaps past timeout, %llu retransmit requests, %llu snapshots (%llu failed, "
                 "%llu stale)\n",
                 static_cast<unsigned long long>(stats_.gaps), static_cast<unsigned long long>(stats_.retx_requests),
@@ -363,7 +427,8 @@ class Receiver {
                   static_cast<unsigned long long>(stats_.sym_mismatches), static_cast<unsigned long long>(stats_.cp_skipped),
                   cps_.size());
       ok = ok && stats_.cp_mismatched == 0 && stats_.cp_matched + stats_.cp_skipped == cps_.size() &&
-           stats_.cp_matched > 0;
+           stats_.cp_matched > 0 &&
+           static_cast<double>(stats_.cp_matched) >= o_.min_compared * static_cast<double>(cps_.size());
     }
     // Without a snapshot, every book op must have hit a live order. After a snapshot,
     // flows restart, but op validity still holds.
@@ -386,7 +451,10 @@ class Receiver {
   unsigned attempts_ = 0;
   bool counted_ = false;
   net::Fd snap_fd_;
-  std::vector<std::uint8_t> snap_buf_;
+  std::uint8_t snap_hdr_[8] = {};
+  std::unique_ptr<std::uint8_t[]> snap_data_;
+  std::size_t snap_cap_ = 0, snap_size_ = 0;
+  std::uint64_t snap_hash_ = 0;
   std::size_t snap_got_ = 0;
   bool snap_sized_ = false;
   std::uint64_t snap_want_ = 0;
@@ -394,6 +462,10 @@ class Receiver {
   net::SnapshotLoader loader_;
   bool loading_ = false;
   std::int64_t load_t0_ = 0;
+  std::int64_t prev_iter_ = 0;
+  const Checkpoint* checking_ = nullptr;
+  std::size_t check_pos_ = 0, check_bad_ = 0;
+  bool iter_checked_ = false, was_loading_ = false, was_backlog_ = false;
   // Bound once so the arbiter gets a reference to a stable callable.
   struct Deliver {
     Receiver* r;
@@ -403,8 +475,8 @@ class Receiver {
 
 int usage(const char* argv0) {
   std::fprintf(stderr, "usage: %s [--a H:P] [--b H:P] [--retx H:P] [--snap H:P] [--golden FILE] [--gap-timeout-us N]\n"
-                       "  [--retx-timeout-us N] [--retx-attempts N] [--window N] [--max-orders N] [--idle-timeout-s N] "
-                       "[--drain-budget N] [--load-budget N] [--cpu N]\n", argv0);
+                       "  [--retx-timeout-us N] [--retx-attempts N] [--window N] [--pool N] [--min-compared F] [--max-orders N] [--idle-timeout-s N] "
+                       "[--drain-budget N] [--load-budget N] [--cpu N] [--no-numa-local]\n", argv0);
   return 2;
 }
 
@@ -428,9 +500,12 @@ int main(int argc, char** argv) {
       else if (a == "--retx-timeout-us") o.retx_timeout_ns = std::atoll(val()) * 1000;
       else if (a == "--retx-attempts") o.retx_attempts = static_cast<unsigned>(std::atoi(val()));
       else if (a == "--window") o.window = std::strtoull(val(), nullptr, 10);
+      else if (a == "--pool") o.pool = std::strtoull(val(), nullptr, 10);
+      else if (a == "--min-compared") o.min_compared = std::atof(val());
       else if (a == "--max-orders") o.max_orders = std::strtoull(val(), nullptr, 10);
       else if (a == "--idle-timeout-s") o.idle_timeout_s = static_cast<unsigned>(std::atoi(val()));
       else if (a == "--cpu") o.cpu = std::atoi(val());
+      else if (a == "--no-numa-local") o.numa_local = false;
       else if (a == "--drain-budget") o.drain_budget = std::strtoull(val(), nullptr, 10);
       else if (a == "--load-budget") o.load_budget = std::strtoull(val(), nullptr, 10);
       else return usage(argv[0]);
@@ -446,6 +521,8 @@ int main(int argc, char** argv) {
       CPU_SET(o.cpu, &set);
       if (::sched_setaffinity(0, sizeof set, &set) != 0) std::perror("sched_setaffinity");
     }
+    const int node = o.numa_local ? net::prefer_local_numa_node() : -1;
+    if (o.numa_local) std::fprintf(stderr, "[receiver] memory policy: prefer NUMA node %d (NUMA balancing off)\n", node);
     auto r = std::make_unique<Receiver>(o);
     std::fprintf(stderr, "[receiver] joined %s:%u and %s:%u; waiting for data\n", o.a.host.c_str(), o.a.port,
                  o.b.host.c_str(), o.b.port);

@@ -45,6 +45,35 @@ class OrderBooks {
   // the map and returned to the free list, so the slab and map are not swept.
   void reset() noexcept { reset_range(0, kMaxLocates); }
 
+  // Incremental reset: empties locates starting at `loc`, a level at a time, until about
+  // `budget` units are done (an order removed or an empty locate visited). Advances `loc`;
+  // the reset is complete when loc == kMaxLocates. Returns the units used.
+  std::size_t reset_step(std::size_t& loc, std::size_t budget) noexcept {
+    std::size_t used = 0;
+    while (loc < books_.size() && used < budget) {
+      SymbolBook& b = books_[loc];
+      std::vector<Level>* side = !b.bids.empty() ? &b.bids : !b.asks.empty() ? &b.asks : nullptr;
+      if (side == nullptr) {
+        b.flows = {};
+        std::memset(b.stock, ' ', sizeof b.stock);
+        ++loc;
+        ++used;
+        continue;
+      }
+      const Level& l = side->back();
+      for (std::uint32_t i = l.head; i != kNil;) {
+        const std::uint32_t nx = slab_[i].next;
+        map_.erase(slab_[i].ref);
+        release(i);
+        i = nx;
+      }
+      used += l.count + 1;
+      side->pop_back();
+    }
+    if (map_.size() == 0) peak_orders_ = 0;
+    return used;
+  }
+
   // reset() for locates [lo, hi), so a large reset can be spread over several calls.
   void reset_range(std::size_t lo, std::size_t hi) noexcept {
     for (std::size_t loc = lo; loc < hi && loc < books_.size(); ++loc) {
@@ -187,6 +216,20 @@ class OrderBooks {
   void for_each_level(Locate loc, Side side, F&& f) const {
     const std::vector<Level>& lv = levels(books_[loc], side);
     for (auto it = lv.rbegin(); it != lv.rend(); ++it) f(price_of(it->key, side), it->shares, it->count);
+  }
+
+  // Full depth without allocating: level_fn(price, shares, count) for each level, best
+  // first, then order_fn(ref, shares) for each of its orders, oldest first.
+  template <class LevelFn, class OrderFn>
+  void visit_depth(Locate loc, Side side, LevelFn&& level_fn, OrderFn&& order_fn) const {
+    const std::vector<Level>& lv = levels(books_[loc], side);
+    for (auto it = lv.rbegin(); it != lv.rend(); ++it) {
+      level_fn(price_of(it->key, side), it->shares, it->count);
+      for (std::uint32_t i = it->head; i != kNil; i = slab_[i].next) order_fn(slab_[i].ref, slab_[i].shares);
+    }
+  }
+  [[nodiscard]] std::size_t level_count(Locate loc, Side side) const noexcept {
+    return levels(books_[loc], side).size();
   }
 
   [[nodiscard]] BookSnap snapshot(Locate loc) const {

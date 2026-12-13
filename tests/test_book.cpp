@@ -250,6 +250,8 @@ TEST(BookHash, SameForBothImplementationsAndSensitiveToQueueOrder) {
   load(b);
   const std::uint64_t ha = book_hash(a.snapshot(3));
   EXPECT_EQ(ha, book_hash(b.snapshot(3)));
+  EXPECT_EQ(ha, book_hash_live(a, 3));
+  EXPECT_EQ(book_hash(BookSnap{}), book_hash_live(a, 4));
   EXPECT_NE(ha, book_hash(BookSnap{}));
 
   // Same levels and totals, different queue order: different hash.

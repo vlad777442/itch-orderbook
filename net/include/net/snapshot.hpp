@@ -39,8 +39,8 @@ namespace detail {
 inline void put(std::vector<std::uint8_t>& v, std::uint64_t x, int bytes) {
   for (int i = bytes - 1; i >= 0; --i) v.push_back(static_cast<std::uint8_t>(x >> (8 * i)));
 }
-inline std::uint64_t fnv(const std::uint8_t* p, std::size_t n) {
-  std::uint64_t h = 0xCBF29CE484222325ull;
+inline constexpr std::uint64_t kFnvBasis = 0xCBF29CE484222325ull;
+inline std::uint64_t fnv(const std::uint8_t* p, std::size_t n, std::uint64_t h = kFnvBasis) {
   for (std::size_t i = 0; i < n; ++i) {
     h ^= p[i];
     h *= 0x100000001B3ull;
@@ -106,7 +106,10 @@ struct SnapshotInfo {
 };
 
 // Check a snapshot without applying it. Returns an error message, or "" if valid.
-inline std::string validate_snapshot(const std::uint8_t* p, std::size_t n, SnapshotInfo* info = nullptr) {
+// `body_hash`, when given, is the FNV-1a of p[0, n-8) computed by the caller (e.g. as the
+// bytes arrived), which saves a pass over a large snapshot.
+inline std::string validate_snapshot(const std::uint8_t* p, std::size_t n, SnapshotInfo* info = nullptr,
+                                     const std::uint64_t* body_hash = nullptr) {
   if (n < kSnapHeader + 8) return "snapshot too short";
   if (std::memcmp(p, kSnapMagic, 8) != 0) return "bad magic";
   if (itch::load_be32(p + 8) != kSnapVersion) return "unsupported version";
@@ -115,7 +118,8 @@ inline std::string validate_snapshot(const std::uint8_t* p, std::size_t n, Snaps
   if (n_ord > (n / kSnapOrder) + 1) return "order count too large";
   const std::size_t want = kSnapHeader + std::size_t{n_sym} * kSnapSymbol + n_ord * kSnapOrder + 8;
   if (n != want) return "length mismatch";
-  if (detail::fnv(p, n - 8) != itch::load_be64(p + n - 8)) return "checksum mismatch";
+  const std::uint64_t h = body_hash ? *body_hash : detail::fnv(p, n - 8);
+  if (h != itch::load_be64(p + n - 8)) return "checksum mismatch";
   if (info) *info = {itch::load_be64(p + 12), n_sym, n_ord};
   return "";
 }
@@ -127,8 +131,9 @@ inline std::string validate_snapshot(const std::uint8_t* p, std::size_t n, Snaps
 // final step the books are partly loaded and must not be fed messages.
 class SnapshotLoader {
  public:
-  std::string begin(const std::uint8_t* p, std::size_t n, book::Feed<book::OrderBooks>& feed) {
-    if (std::string err = validate_snapshot(p, n, &info_); !err.empty()) return err;
+  std::string begin(const std::uint8_t* p, std::size_t n, book::Feed<book::OrderBooks>& feed,
+                    const std::uint64_t* body_hash = nullptr) {
+    if (std::string err = validate_snapshot(p, n, &info_, body_hash); !err.empty()) return err;
     p_ = p;
     feed_ = &feed;
     phase_ = Phase::kReset;
@@ -143,14 +148,8 @@ class SnapshotLoader {
     while (budget > 0) {
       switch (phase_) {
         case Phase::kReset: {
-          // ~64 locates per unit: emptying a locate without orders is a few stores.
-          const std::size_t span = budget >= book::kMaxLocates ? book::kMaxLocates : 64 * budget;
-          const std::size_t hi = std::min<std::size_t>(cursor_ + span, book::kMaxLocates);
-          const std::size_t before = books.live_orders();
-          books.reset_range(cursor_, hi);
-          const std::size_t work = (hi - cursor_) / 64 + (before - books.live_orders());
-          budget = work >= budget ? 0 : budget - work;
-          cursor_ = hi;
+          const std::size_t used = books.reset_step(cursor_, budget);
+          budget = used >= budget ? 0 : budget - used;
           if (cursor_ == book::kMaxLocates) {
             feed_->import_state(p_[20] != 0, static_cast<char>(p_[21]));
             phase_ = Phase::kSymbols;

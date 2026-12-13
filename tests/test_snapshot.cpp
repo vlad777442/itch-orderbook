@@ -105,6 +105,8 @@ void expect_same(Feed<OrderBooks>& a, Feed<OrderBooks>& b, const char* when) {
   for (Locate l : kLocs) {
     ASSERT_EQ(a.books().snapshot(l), b.books().snapshot(l)) << when << " locate " << l;
     EXPECT_EQ(book_hash(a.books().snapshot(l)), book_hash(b.books().snapshot(l)));
+    EXPECT_EQ(book_hash_live(a.books(), l), book_hash(a.books().snapshot(l))) << "live hash differs";
+    EXPECT_EQ(book_hash_live(b.books(), l), book_hash(b.books().snapshot(l))) << "live hash differs";
     EXPECT_EQ(a.trading_state(l), b.trading_state(l)) << when;
     EXPECT_EQ(a.continuous(l), b.continuous(l)) << when;
     EXPECT_EQ(a.books().stock(l), b.books().stock(l));
@@ -213,7 +215,17 @@ TEST(OrderBooksReset, ReturnsEverySlotAndEmptiesMap) {
     EXPECT_EQ(b->add(999'999, 1, book::Side::kBuy, 1, 1), book::Status::kFull);
     // Some churn so free-list order differs from slab order.
     for (std::size_t i = 0; i < kCap; i += 3) ASSERT_EQ(b->remove(round * 10'000 + i + 1), book::Status::kOk);
-    b->reset();
+    if (round == 1) {
+      std::size_t loc = 0;
+      int steps = 0;
+      while (loc < book::kMaxLocates) {
+        b->reset_step(loc, 5);
+        ++steps;
+      }
+      EXPECT_GT(steps, 100);
+    } else {
+      b->reset();
+    }
     EXPECT_EQ(b->live_orders(), 0u);
     for (book::Locate l = 1; l <= 7; ++l) {
       EXPECT_TRUE(b->snapshot(l).bids.empty());
