@@ -112,5 +112,30 @@ priority even when price and size are unchanged.
 
 ## Measurements
 
-None yet. Throughput and latency numbers will be recorded here once a full trading day has been replayed,
-together with the hardware and the compiler flags used.
+Hardware: Intel Xeon Silver 4210R @ 2.40 GHz (40 logical CPUs), 62 GB RAM, Ubuntu 22.04, Linux 5.15.
+Compiler: GCC 11.4, Release (`-O3 -DNDEBUG -march=native`). The machine is shared, and each figure
+below comes from a single run, so the timings are preliminary. Phase 3 replaces them with repeated
+benchmarks.
+
+Data: `01302020.NASDAQ_ITCH50` (Jan 30 2020, 12,952,050,754 bytes).
+
+### Correctness on the full day
+
+| Check | Result |
+|-------|--------|
+| Messages parsed | 423,285,709; 0 unknown types, 0 bad lengths, 0 trailing bytes, 0 timestamp regressions |
+| Book operations (A+F+E+C+X+D+U) | 417,219,234, all valid: 0 unknown refs, 0 executions/cancels larger than the order |
+| Optimized vs baseline (`--verify`, 49 checkpoints every 256 MiB) | identical full depth for every symbol at every checkpoint, up to 8,900 non-empty books and 1,922,554 resting orders at one checkpoint |
+| Share conservation per symbol | holds for all symbols |
+| Peak live orders | 1,925,638 (slab capacity 8,388,608) |
+| Crossed inside market during continuous trading | 458 checks found a crossed book. The first 64 are all one symbol (DTSS, 09:52:29.89, bid 4.82 > ask 3.25). Not yet explained: see Phase 3 |
+
+Per-type counts (`itch_count`) have not yet been compared with an independent parser (Phase 3).
+
+### Throughput (single runs, before any optimization)
+
+| What | Time | Rate |
+|------|------|------|
+| Parse only (`itch_count`, pages pre-touched) | 6.5 s and 12.7 s on two runs | 65.4 and 33.4 M msg/s |
+| Parse + optimized book (`replay_offline`) | 95.7 s | 4.4 M msg/s, 226 ns/msg |
+| Parse + `std::map` baseline (`replay_offline --book baseline`) | 434.4 s | 1.0 M msg/s, 1026 ns/msg |
