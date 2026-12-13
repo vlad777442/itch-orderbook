@@ -30,6 +30,7 @@ endif()
 
 add_subdirectory(itch)
 add_subdirectory(book)
+find_package(Threads REQUIRED)
 add_subdirectory(net)
 add_subdirectory(tools)
 

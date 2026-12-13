@@ -204,6 +204,54 @@ TEST(Arbiter, ResyncFarAheadSweepsWindow) {
   EXPECT_EQ(a.next_expected(), 101u);
 }
 
+TEST(Arbiter, DrainBudgetReleasesBacklogInSteps) {
+  Arbiter a(1 << 10, 1 << 10);
+  a.set_drain_budget(10);
+  Sink sink;
+  std::mt19937_64 rng(9);
+  const auto pkts = packetize(1, 100, rng, 1);
+  for (std::size_t i = 1; i < 100; ++i) feed(a, pkts[i], sink);  // 2..100 held
+  EXPECT_EQ(a.gap().from, 1u);
+  EXPECT_EQ(a.gap().to, 2u);
+  feed(a, pkts[0], sink);  // 1 in order + 10 from the window
+  EXPECT_EQ(sink.n, 11u);
+  EXPECT_TRUE(a.backlog());
+  EXPECT_EQ(a.gap().from, a.gap().to) << "a pending backlog is not a gap";
+  feed(a, pkts[11], sink);  // duplicate of a held message while backlogged
+  feed(a, pkts[12], sink);  // seq 13 is held: duplicate
+  int pumps = 0;
+  while (a.backlog()) {
+    a.pump(sink);
+    ++pumps;
+  }
+  EXPECT_EQ(pumps, 9);
+  EXPECT_TRUE(sink.ok);
+  EXPECT_EQ(sink.n, 100u);
+  EXPECT_EQ(a.free_buffers(), std::size_t{1} << 10);
+}
+
+TEST(Arbiter, PausedHoldsEvenInOrderMessages) {
+  Arbiter a(1 << 10, 1 << 10);
+  Sink sink;
+  std::mt19937_64 rng(10);
+  const auto pkts = packetize(1, 50, rng, 1);
+  for (std::size_t i = 0; i < 10; ++i) feed(a, pkts[i], sink);
+  a.set_paused(true);
+  for (std::size_t i = 10; i < 30; ++i) feed(a, pkts[i], sink);
+  EXPECT_EQ(sink.n, 10u);
+  EXPECT_EQ(a.held_now(), 20u);
+  a.pump(sink);
+  EXPECT_EQ(sink.n, 10u);
+  // Snapshot as of 15 loaded: resume.
+  a.set_paused(false);
+  sink.expect = 16;
+  a.resync(15, sink);
+  for (std::size_t i = 30; i < 50; ++i) feed(a, pkts[i], sink);
+  EXPECT_TRUE(sink.ok);
+  EXPECT_EQ(a.next_expected(), 51u);
+  EXPECT_EQ(a.free_buffers(), std::size_t{1} << 10);
+}
+
 TEST(Arbiter, WrongSessionDropped) {
   Arbiter a(16, 64);
   Sink sink;
@@ -230,8 +278,13 @@ TEST_P(ArbiterFaults, ExactlyOnceInOrderAfterRepair) {
   FaultConfig fb{0.05, 0.05, 0.05, 8, seed * 2 + 2};
   FaultInjector ia(fa), ib(fb);
   Arbiter a(1 << 14, (1 << 14) + 64);
+  const bool budgeted = seed % 2 == 0;  // even seeds: small drain budget, pumped per packet
+  if (budgeted) a.set_drain_budget(5);
   Sink sink;
-  auto send = [&](const std::uint8_t* p, std::size_t n) { feed(a, Bytes(p, p + n), sink); };
+  auto send = [&](const std::uint8_t* p, std::size_t n) {
+    feed(a, Bytes(p, p + n), sink);
+    if (budgeted) a.pump(sink);
+  };
   for (const Bytes& p : pkts) {
     ia.submit(p.data(), p.size(), send);
     ib.submit(p.data(), p.size(), send);
@@ -244,11 +297,13 @@ TEST_P(ArbiterFaults, ExactlyOnceInOrderAfterRepair) {
   EXPECT_GT(a.stats().held, 0u);
 
   int repairs = 0;
+  while (a.backlog()) a.pump(sink);
   while (!a.ended()) {
     const Gap g = a.gap();
     ASSERT_LT(g.from, g.to);
     std::mt19937_64 r2(seed + static_cast<std::uint64_t>(repairs));
     for (const Bytes& p : packetize(g.from, g.to - 1, r2, 7)) feed(a, p, sink);
+    while (a.backlog()) a.pump(sink);
     ASSERT_LT(++repairs, 100'000);
   }
   EXPECT_TRUE(sink.ok);

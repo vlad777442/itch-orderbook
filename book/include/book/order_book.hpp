@@ -40,18 +40,30 @@ class OrderBooks {
     reset_slab();
   }
 
-  // Empty every book, as if freshly constructed, keeping all reserved memory (level
-  // capacity included). Used before loading a snapshot; touches the whole slab and map.
-  void reset() noexcept {
-    map_.clear();
-    reset_slab();
-    for (SymbolBook& b : books_) {
-      b.bids.clear();
-      b.asks.clear();
+  // Empty every book, keeping all reserved memory (level capacity included). Used before
+  // loading a snapshot. Cost is O(live orders + locates): each live order is erased from
+  // the map and returned to the free list, so the slab and map are not swept.
+  void reset() noexcept { reset_range(0, kMaxLocates); }
+
+  // reset() for locates [lo, hi), so a large reset can be spread over several calls.
+  void reset_range(std::size_t lo, std::size_t hi) noexcept {
+    for (std::size_t loc = lo; loc < hi && loc < books_.size(); ++loc) {
+      SymbolBook& b = books_[loc];
+      for (auto* side : {&b.bids, &b.asks}) {
+        for (const Level& l : *side) {
+          for (std::uint32_t i = l.head; i != kNil;) {
+            const std::uint32_t nx = slab_[i].next;
+            map_.erase(slab_[i].ref);
+            release(i);
+            i = nx;
+          }
+        }
+        side->clear();
+      }
       b.flows = {};
       std::memset(b.stock, ' ', sizeof b.stock);
     }
-    peak_orders_ = 0;
+    if (map_.size() == 0) peak_orders_ = 0;
   }
 
   OrderBooks(const OrderBooks&) = delete;

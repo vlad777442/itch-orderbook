@@ -134,7 +134,18 @@ TEST_P(SnapshotRoundTrip, RestoredFeedTracksOriginal) {
 
   const std::vector<std::uint8_t> snap = net::encode_snapshot(4242, fa, *ba);
   net::SnapshotInfo info;
-  ASSERT_EQ(net::apply_snapshot(snap.data(), snap.size(), fb, &info), "");
+  if (GetParam() % 2 == 0) {
+    // Load in small steps, as the receiver does.
+    net::SnapshotLoader l;
+    ASSERT_EQ(l.begin(snap.data(), snap.size(), fb), "");
+    int steps = 1;
+    while (!l.step(7)) ++steps;
+    ASSERT_EQ(l.error(), "");
+    EXPECT_GT(steps, 100);
+    info = l.info();
+  } else {
+    ASSERT_EQ(net::apply_snapshot(snap.data(), snap.size(), fb, &info), "");
+  }
   EXPECT_EQ(info.seq, 4242u);
   EXPECT_EQ(info.orders, ba->live_orders());
   expect_same(fa, fb, "after restore");
@@ -186,4 +197,29 @@ TEST(Snapshot, EmptyBook) {
   EXPECT_EQ(bb->live_orders(), 0u);
 }
 
+}  // namespace
+
+namespace {
+TEST(OrderBooksReset, ReturnsEverySlotAndEmptiesMap) {
+  constexpr std::size_t kCap = 1000;
+  auto b = std::make_unique<book::OrderBooks>(book::BookConfig{kCap, 4});
+  for (int round = 0; round < 3; ++round) {
+    for (std::size_t i = 0; i < kCap; ++i) {
+      const auto loc = static_cast<book::Locate>(1 + i % 7);
+      const auto side = i % 2 ? book::Side::kBuy : book::Side::kSell;
+      const auto px = static_cast<std::uint32_t>(side == book::Side::kBuy ? 1000 - i % 13 : 2000 + i % 11);
+      ASSERT_EQ(b->add(round * 10'000 + i + 1, loc, side, 10, px), book::Status::kOk) << round << " " << i;
+    }
+    EXPECT_EQ(b->add(999'999, 1, book::Side::kBuy, 1, 1), book::Status::kFull);
+    // Some churn so free-list order differs from slab order.
+    for (std::size_t i = 0; i < kCap; i += 3) ASSERT_EQ(b->remove(round * 10'000 + i + 1), book::Status::kOk);
+    b->reset();
+    EXPECT_EQ(b->live_orders(), 0u);
+    for (book::Locate l = 1; l <= 7; ++l) {
+      EXPECT_TRUE(b->snapshot(l).bids.empty());
+      EXPECT_TRUE(b->snapshot(l).asks.empty());
+    }
+    EXPECT_EQ(b->remove(round * 10'000 + 2), book::Status::kUnknownRef);
+  }
+}
 }  // namespace

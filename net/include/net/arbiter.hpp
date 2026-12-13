@@ -17,6 +17,7 @@
 // missing sequence and how far known data extends past it.
 
 #include <cstdint>
+#include <climits>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -61,6 +62,8 @@ class Arbiter {
     bufs_[b].refs = 1;  // the caller's reference, released at the end of on_packet
     return b;
   }
+  // Return a buffer from acquire() that was not filled (e.g. recvmmsg returned fewer).
+  void give_back(std::uint32_t b) noexcept { release(b); }
   [[nodiscard]] std::uint8_t* data(std::uint32_t b) noexcept { return bufs_[b].data; }
   [[nodiscard]] static constexpr std::size_t buffer_size() noexcept { return kMaxPacket; }
 
@@ -96,7 +99,11 @@ class Arbiter {
       if (seq + 1 > announced_) announced_ = seq + 1;
       if (seq < next_) {
         ++stats_.duplicates;
-      } else if (seq == next_) {
+      } else if (seq == next_ && !paused_) {
+        if (backlog()) {  // already held, waiting to be pumped
+          ++stats_.duplicates;
+          return;
+        }
         deliver(seq, body, n);
         ++stats_.delivered;
         ++next_;
@@ -126,7 +133,7 @@ class Arbiter {
     if (announced_ <= next_) return {next_, next_};
     if (held_now_ == 0) return {next_, announced_};
     // First held sequence after next_ (scan is bounded by the window; only called on gaps).
-    for (std::uint64_t s = next_ + 1; s < announced_ && s - next_ < slots_.size(); ++s) {
+    for (std::uint64_t s = next_; s < announced_ && s - next_ < slots_.size(); ++s) {
       const Slot& sl = slots_[s & mask_];
       if (sl.buf != kNoBuffer && sl.seq == s) return {next_, s};
     }
@@ -154,6 +161,24 @@ class Arbiter {
     }
     drain(deliver);
   }
+
+  // Deliver held messages that are now in order, up to the drain budget. With a finite
+  // budget, the owner calls this from its poll loop until backlog() is false, so a large
+  // release (gap filled, resync) never stalls socket draining.
+  template <class Deliver>
+  void pump(Deliver&& deliver) {
+    drain(deliver);
+  }
+  [[nodiscard]] bool backlog() const noexcept {
+    const Slot& s = slots_[next_ & mask_];
+    return s.buf != kNoBuffer && s.seq == next_;
+  }
+  // While paused, nothing is delivered: in-order messages are held like out-of-order ones
+  // (used while a snapshot is being loaded in steps).
+  void set_paused(bool p) noexcept { paused_ = p; }
+  [[nodiscard]] bool paused() const noexcept { return paused_; }
+  // Most messages one on_packet/resync/pump call delivers from the window (default: all).
+  void set_drain_budget(std::size_t n) noexcept { drain_budget_ = n == 0 ? 1 : n; }
 
   void set_next(std::uint64_t seq) noexcept {
     next_ = seq;
@@ -194,7 +219,8 @@ class Arbiter {
 
   template <class Deliver>
   void drain(Deliver& deliver) {
-    while (held_now_ != 0) {
+    if (paused_) return;
+    for (std::size_t k = drain_budget_; k != 0 && held_now_ != 0; --k) {
       Slot& s = slots_[next_ & mask_];
       if (s.buf == kNoBuffer || s.seq != next_) return;
       deliver(next_, bufs_[s.buf].data + s.off, s.len);
@@ -209,6 +235,8 @@ class Arbiter {
   std::vector<std::uint32_t> free_;
   std::size_t mask_;
   std::size_t held_now_ = 0;
+  std::size_t drain_budget_ = SIZE_MAX;
+  bool paused_ = false;
   std::uint64_t next_ = 1;       // MoldUDP64 sequences start at 1
   std::uint64_t announced_ = 1;  // one past the highest sequence known to exist
   std::uint64_t end_seq_ = 0;

@@ -15,6 +15,8 @@
 //
 // Encoding and decoding allocate and are for the recovery path only.
 
+#include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -84,7 +86,7 @@ inline std::vector<std::uint8_t> encode_snapshot(std::uint64_t seq, const book::
   }
   std::vector<std::uint8_t> out;
   out.reserve(kSnapHeader + sym.size() + ord.size() + 8);
-  out.insert(out.end(), kSnapMagic, kSnapMagic + 8);
+  for (char c : kSnapMagic) out.push_back(static_cast<std::uint8_t>(c));  // (insert trips a GCC 11 false -Wstringop-overflow)
   put(out, kSnapVersion, 4);
   put(out, seq, 8);
   put(out, st.market_hours ? 1 : 0, 1);
@@ -118,30 +120,100 @@ inline std::string validate_snapshot(const std::uint8_t* p, std::size_t n, Snaps
   return "";
 }
 
-// Replace the feed's and books' state with the snapshot. A snapshot that fails validation
-// changes nothing. An order rejected while loading (only possible if the snapshot exceeds
-// the slab capacity) leaves the books partly loaded; the caller must treat that as fatal.
+// Loads a snapshot into a feed in bounded steps, so a receiver can keep draining its
+// sockets in between. begin() validates and changes nothing on error. step() does at
+// most `budget` units of work (an order added or removed, or a slice of locates) and
+// returns true once loading is finished; check error() then. Between begin() and the
+// final step the books are partly loaded and must not be fed messages.
+class SnapshotLoader {
+ public:
+  std::string begin(const std::uint8_t* p, std::size_t n, book::Feed<book::OrderBooks>& feed) {
+    if (std::string err = validate_snapshot(p, n, &info_); !err.empty()) return err;
+    p_ = p;
+    feed_ = &feed;
+    phase_ = Phase::kReset;
+    cursor_ = 0;
+    q_ = p + kSnapHeader;
+    error_.clear();
+    return "";
+  }
+
+  bool step(std::size_t budget) {
+    book::OrderBooks& books = feed_->books();
+    while (budget > 0) {
+      switch (phase_) {
+        case Phase::kReset: {
+          // ~64 locates per unit: emptying a locate without orders is a few stores.
+          const std::size_t span = budget >= book::kMaxLocates ? book::kMaxLocates : 64 * budget;
+          const std::size_t hi = std::min<std::size_t>(cursor_ + span, book::kMaxLocates);
+          const std::size_t before = books.live_orders();
+          books.reset_range(cursor_, hi);
+          const std::size_t work = (hi - cursor_) / 64 + (before - books.live_orders());
+          budget = work >= budget ? 0 : budget - work;
+          cursor_ = hi;
+          if (cursor_ == book::kMaxLocates) {
+            feed_->import_state(p_[20] != 0, static_cast<char>(p_[21]));
+            phase_ = Phase::kSymbols;
+            cursor_ = 0;
+          }
+          break;
+        }
+        case Phase::kSymbols:
+          for (; cursor_ < info_.symbols && budget > 0; ++cursor_, q_ += kSnapSymbol, --budget) {
+            const book::Locate loc = itch::load_be16(q_);
+            books.on_directory(loc, std::string_view(reinterpret_cast<const char*>(q_ + 2), 8));
+            feed_->import_symbol(loc, static_cast<char>(q_[10]), q_[11]);
+          }
+          if (cursor_ == info_.symbols) {
+            phase_ = Phase::kOrders;
+            cursor_ = 0;
+          }
+          break;
+        case Phase::kOrders:
+          for (; cursor_ < info_.orders && budget > 0; ++cursor_, q_ += kSnapOrder, --budget) {
+            const book::Status s = books.add(itch::load_be64(q_), itch::load_be16(q_ + 8),
+                                             q_[10] == 0 ? book::Side::kBuy : book::Side::kSell,
+                                             itch::load_be32(q_ + 11), itch::load_be32(q_ + 15));
+            if (s != book::Status::kOk) {
+              error_ = std::string("snapshot order rejected: ") + book::to_string(s);
+              phase_ = Phase::kDone;
+              return true;
+            }
+          }
+          if (cursor_ == info_.orders) phase_ = Phase::kDone;
+          break;
+        case Phase::kDone:
+          return true;
+      }
+    }
+    return phase_ == Phase::kDone;
+  }
+
+  [[nodiscard]] const SnapshotInfo& info() const noexcept { return info_; }
+  [[nodiscard]] const std::string& error() const noexcept { return error_; }
+
+ private:
+  enum class Phase { kReset, kSymbols, kOrders, kDone };
+  const std::uint8_t* p_ = nullptr;
+  const std::uint8_t* q_ = nullptr;
+  book::Feed<book::OrderBooks>* feed_ = nullptr;
+  SnapshotInfo info_;
+  Phase phase_ = Phase::kDone;
+  std::uint64_t cursor_ = 0;
+  std::string error_;
+};
+
+// Replace the feed's and books' state with the snapshot, in one go. A snapshot that fails
+// validation changes nothing. An order rejected while loading (only possible if the
+// snapshot exceeds the slab capacity) leaves the books partly loaded; treat that as fatal.
 inline std::string apply_snapshot(const std::uint8_t* p, std::size_t n, book::Feed<book::OrderBooks>& feed,
                                   SnapshotInfo* info = nullptr) {
-  SnapshotInfo si;
-  if (std::string err = validate_snapshot(p, n, &si); !err.empty()) return err;
-  book::OrderBooks& books = feed.books();
-  books.reset();
-  feed.import_state(p[20] != 0, static_cast<char>(p[21]));
-  const std::uint8_t* q = p + kSnapHeader;
-  for (std::uint32_t i = 0; i < si.symbols; ++i, q += kSnapSymbol) {
-    const book::Locate loc = itch::load_be16(q);
-    books.on_directory(loc, std::string_view(reinterpret_cast<const char*>(q + 2), 8));
-    feed.import_symbol(loc, static_cast<char>(q[10]), q[11]);
+  SnapshotLoader l;
+  if (std::string err = l.begin(p, n, feed); !err.empty()) return err;
+  while (!l.step(SIZE_MAX / 2)) {
   }
-  for (std::uint64_t i = 0; i < si.orders; ++i, q += kSnapOrder) {
-    const book::Status s = books.add(itch::load_be64(q), itch::load_be16(q + 8),
-                                     q[10] == 0 ? book::Side::kBuy : book::Side::kSell, itch::load_be32(q + 11),
-                                     itch::load_be32(q + 15));
-    if (s != book::Status::kOk) return std::string("snapshot order rejected: ") + book::to_string(s);
-  }
-  if (info) *info = si;
-  return "";
+  if (info) *info = l.info();
+  return l.error();
 }
 
 }  // namespace net
