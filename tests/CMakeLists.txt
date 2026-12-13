@@ -15,6 +15,6 @@ include(GoogleTest)
 gtest_discover_tests(itch_tests DISCOVERY_TIMEOUT 30)
 gtest_discover_tests(book_tests DISCOVERY_TIMEOUT 30)
 
-add_executable(net_tests test_net.cpp)
+add_executable(net_tests test_net.cpp test_snapshot.cpp)
 target_link_libraries(net_tests PRIVATE net::net book::book book::baseline GTest::gtest_main)
 gtest_discover_tests(net_tests DISCOVERY_TIMEOUT 30)

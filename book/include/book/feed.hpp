@@ -115,6 +115,26 @@ class Feed {
   void on(const itch::CrossTrade&) noexcept { ++stats_.cross_trades; }
   void on(const itch::BrokenTrade&) noexcept { ++stats_.broken_trades; }
 
+  // ---- recovery: the non-book state a snapshot must carry (see net/snapshot.hpp)
+  struct State {
+    bool market_hours;
+    char system_event;
+    const std::array<char, kMaxLocates>* trading_state;
+    const std::array<std::uint8_t, kMaxLocates>* settling;
+  };
+  [[nodiscard]] State export_state() const noexcept { return {market_hours_, system_event_, &state_, &settling_}; }
+  void import_state(bool market_hours, char system_event) noexcept {
+    market_hours_ = market_hours;
+    system_event_ = system_event;
+    state_.fill(' ');
+    settling_.fill(0);
+  }
+  void import_symbol(Locate loc, char trading_state, std::uint8_t settling) noexcept {
+    state_[loc] = trading_state;
+    settling_[loc] = settling;
+  }
+  [[nodiscard]] Books& books() noexcept { return books_; }
+
   [[nodiscard]] const FeedStats& stats() const noexcept { return stats_; }
   [[nodiscard]] char trading_state(Locate loc) const noexcept { return state_[loc]; }
   [[nodiscard]] bool market_hours() const noexcept { return market_hours_; }

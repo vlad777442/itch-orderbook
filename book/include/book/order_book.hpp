@@ -37,9 +37,21 @@ class OrderBooks {
       : map_(cfg.max_orders), books_(kMaxLocates), level_reserve_(cfg.level_reserve) {
     if (cfg.max_orders >= kNil) throw std::invalid_argument("OrderBooks: max_orders too large");
     slab_.resize(cfg.max_orders);
-    for (std::uint32_t i = 0; i + 1 < slab_.size(); ++i) slab_[i].next = i + 1;
-    slab_.back().next = kNil;
-    free_head_ = 0;
+    reset_slab();
+  }
+
+  // Empty every book, as if freshly constructed, keeping all reserved memory (level
+  // capacity included). Used before loading a snapshot; touches the whole slab and map.
+  void reset() noexcept {
+    map_.clear();
+    reset_slab();
+    for (SymbolBook& b : books_) {
+      b.bids.clear();
+      b.asks.clear();
+      b.flows = {};
+      std::memset(b.stock, ' ', sizeof b.stock);
+    }
+    peak_orders_ = 0;
   }
 
   OrderBooks(const OrderBooks&) = delete;
@@ -262,6 +274,12 @@ class OrderBooks {
     if (o.next != kNil) slab_[o.next].prev = o.prev; else l.tail = o.prev;
     l.shares -= o.shares;
     if (--l.count == 0) lv.erase(it);
+  }
+
+  void reset_slab() noexcept {
+    for (std::uint32_t i = 0; i + 1 < slab_.size(); ++i) slab_[i].next = i + 1;
+    slab_.back().next = kNil;
+    free_head_ = 0;
   }
 
   void release(std::uint32_t idx) noexcept {

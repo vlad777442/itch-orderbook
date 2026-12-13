@@ -6,6 +6,7 @@
 // shifting, so there are no tombstones and probe chains never degrade over a long day of
 // add/delete churn.
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <stdexcept>
@@ -71,6 +72,12 @@ class OrderMap {
     slots_[i] = Slot{0, kNone};
     --size_;
     return val;
+  }
+
+  // Remove every entry (startup/recovery only: touches the whole table).
+  void clear() noexcept {
+    std::fill(slots_.begin(), slots_.end(), Slot{0, kNone});
+    size_ = 0;
   }
 
   // Hint: pull the key's home slot into cache ahead of a find/insert/erase.
